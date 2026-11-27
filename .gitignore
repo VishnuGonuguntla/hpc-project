@@ -218,3 +218,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- perfstack ---
+# Measured runs stay local. Commit one example run if it is useful as a fixture.
+# (gitignore has no trailing comments: a pattern must be alone on its line.)
+runs/
+.venv/
+# Raw scrape archives live under runs/ and are covered above. Captured Stage-2
+# fixtures in tests/data/ are deliberately NOT ignored -- they are the snapshot
+# that makes a vLLM upgrade fail loudly.

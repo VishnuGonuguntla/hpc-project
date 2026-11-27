@@ -1,0 +1,7 @@
+# The default: everything on this machine, no orchestrator.
+[transport]
+kind = "local"
+
+[discovery]
+kind = "static"
+nodes = ["localhost"]

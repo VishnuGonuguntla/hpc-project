@@ -1,0 +1,9 @@
+# A long shared prefix, as in a common system prompt or multi-turn chat.
+# Exercises the prefix cache; compare hit rate against `smoke`.
+n_requests = 200
+warmup_requests = 16
+concurrency = 32
+input_len = 2048
+shared_prefix_len = 1536
+output_len = 64
+seed = 1234

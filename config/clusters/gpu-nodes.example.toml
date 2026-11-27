@@ -1,0 +1,28 @@
+# A handful of GPU boxes reached over SSH. Copy to `<name>.local.toml`
+# (gitignored) and fill in your values, then pass `--cluster <name>`.
+#
+# The GPU agent is pushed to each node and run there; it is stdlib-only, so the
+# node needs no virtualenv. Install `nvidia-ml-py` on the node for the NVML
+# backend, or run nv-hostengine for DCGM.
+[transport]
+kind = "ssh"
+host = "gpu01.example.invalid"
+user = "myuser"
+port = 22
+
+[discovery]
+kind = "static"
+nodes = ["gpu01", "gpu02", "gpu03"]
+endpoints = ["http://gpu01:8000"]
+
+[gpu]
+# DCGM gives real SM/tensor/DRAM activity; NVML cannot measure SM activity at all.
+backend = "auto"          # auto | dcgm | nvml | synthetic
+interval_ms = 100
+agent_path = "/tmp/perfstack-gpu-agent.py"
+
+[launch]
+# Pin by UUID, never index: index order depends on CUDA_DEVICE_ORDER and on
+# which devices are visible, so index pinning silently mislabels GPUs.
+gpu_uuids = []
+lock_clocks = true

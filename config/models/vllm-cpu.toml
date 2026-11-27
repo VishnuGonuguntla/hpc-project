@@ -1,0 +1,8 @@
+# The Stage-2 CPU container. Numbers from it are meaningless as performance
+# figures -- it exists to pin down metric names and bucket edges.
+base_url = "http://127.0.0.1:8000"
+model = "Qwen/Qwen2.5-0.5B-Instruct"
+dtype = "bfloat16"
+max_num_seqs = 16
+max_model_len = 2048
+enable_prefix_caching = true

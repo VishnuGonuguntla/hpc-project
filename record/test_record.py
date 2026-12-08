@@ -10,55 +10,16 @@ import anyio
 import httpx2
 import pytest
 import uvicorn
-from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
 from starlette.applications import Starlette
 from starlette.responses import StreamingResponse
 from starlette.routing import Route
 
 HERE = Path(__file__).parent
-TAP = HERE / "mcp_tap.py"
 PROXY = HERE / "llm_proxy.py"
-SERVER = HERE.parent / "mcp_server" / "server.py"
 
 
 def read_jsonl(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
-
-
-# ---------- MCP tap ----------
-
-def test_tap_passes_through_and_records(tmp_path):
-    (tmp_path / "hello.txt").write_text("hi")
-    log = tmp_path / "run" / "mcp.jsonl"
-    params = StdioServerParameters(command=sys.executable, args=[
-        str(TAP), "--log", str(log), "--",
-        sys.executable, str(SERVER), "--sandbox", str(tmp_path)])
-
-    async def session():
-        async with stdio_client(params) as (read, write), ClientSession(read, write) as s:
-            await s.initialize()
-            return await s.call_tool("read_file", {"path": "hello.txt"})
-
-    assert anyio.run(session).content[0].text == "hi"
-
-    records = read_jsonl(log)
-    assert records[0]["dir"] == "to_server" and records[0]["msg"]["method"] == "initialize"
-    call = next(r for r in records if r["msg"].get("method") == "tools/call")
-    reply = next(r for r in records if r["dir"] == "to_client" and r["msg"].get("id") == call["msg"]["id"])
-    assert call["msg"]["params"]["name"] == "read_file"
-    assert reply["msg"]["result"]["content"][0]["text"] == "hi"
-    assert [r["t"] for r in records] == sorted(r["t"] for r in records)
-
-
-def test_tap_keeps_exit_code_and_stderr(tmp_path):
-    log = tmp_path / "mcp.jsonl"
-    fake_server = "import sys; sys.stderr.write('boom'); sys.exit(3)"
-    done = subprocess.run([sys.executable, str(TAP), "--log", str(log), "--",
-                           sys.executable, "-c", fake_server], input=b"", capture_output=True)
-    assert done.returncode == 3
-    assert b"boom" in done.stderr
-    assert (tmp_path / "mcp.stderr.log").read_text() == "boom"
 
 
 # ---------- LLM proxy ----------

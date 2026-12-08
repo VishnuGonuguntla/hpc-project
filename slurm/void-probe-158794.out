@@ -1,0 +1,113 @@
+
+===== node =====
+gracehop1
+Fri Nov 20 12:48:54 AM CET 2026
+72
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+VERSION_ID="24.04"
+ID=ubuntu
+SLURM_JOB_END_TIME=1795132733
+end=2026-11-20T00:58:53 timelimit=10:00
+
+===== apptainer =====
+/usr/bin/apptainer
+apptainer version 1.5.5
+image: /home/woody/ihpc/ihpc164h/void/images/base.sif
+f4d811033454707ebf9fdb9ab71f4c1f01d84e899f4153b4ad64d01996e6b80f  /home/woody/ihpc/ihpc164h/void/images/base.sif
+--- image OS (should match the node):
+VERSION_ID="22.04"
+ID=ubuntu
+
+===== 1. mounts with --containall + one bind =====
+overlay / overlay ro,nodev,relatime,lowerdir=/var/lib/apptainer/mnt/session/overlay-lowerdir:/var/lib/apptainer/mnt/session/rootfs,redirect_dir=nofollow,userxattr 0 0
+tmpfs /dev tmpfs rw,nosuid,relatime,size=65536k,uid=214273,gid=23950,inode64 0 0
+tmpfs /dev/shm tmpfs rw,nosuid,nodev,relatime,uid=214273,gid=23950,inode64 0 0
+mqueue /dev/mqueue mqueue rw,nosuid,nodev,relatime 0 0
+devpts /dev/pts devpts rw,nosuid,noexec,relatime,mode=620,ptmxmode=666 0 0
+udev /dev/tty devtmpfs rw,nosuid,relatime,size=246711984k,nr_inodes=61677996,mode=755,inode64 0 0
+udev /dev/null devtmpfs rw,nosuid,relatime,size=246711984k,nr_inodes=61677996,mode=755,inode64 0 0
+udev /dev/zero devtmpfs rw,nosuid,relatime,size=246711984k,nr_inodes=61677996,mode=755,inode64 0 0
+udev /dev/random devtmpfs rw,nosuid,relatime,size=246711984k,nr_inodes=61677996,mode=755,inode64 0 0
+udev /dev/urandom devtmpfs rw,nosuid,relatime,size=246711984k,nr_inodes=61677996,mode=755,inode64 0 0
+/dev/sda2 /etc/hosts ext4 rw,nosuid,nodev,relatime,stripe=32 0 0
+/dev/sda2 /etc/localtime ext4 rw,nosuid,nodev,relatime,stripe=32 0 0
+proc /proc proc rw,nosuid,nodev,relatime 0 0
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+efivarfs /sys/firmware/efi/efivars efivarfs rw,nosuid,nodev,noexec,relatime 0 0
+securityfs /sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime 0 0
+cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot 0 0
+pstore /sys/fs/pstore pstore rw,nosuid,nodev,noexec,relatime 0 0
+bpf /sys/fs/bpf bpf rw,nosuid,nodev,noexec,relatime,mode=700 0 0
+debugfs /sys/kernel/debug debugfs rw,nosuid,nodev,noexec,relatime 0 0
+tracefs /sys/kernel/tracing tracefs rw,nosuid,nodev,noexec,relatime 0 0
+fusectl /sys/fs/fuse/connections fusectl rw,nosuid,nodev,noexec,relatime 0 0
+configfs /sys/kernel/config configfs rw,nosuid,nodev,noexec,relatime 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev,relatime,size=65536k,uid=214273,gid=23950,inode64 0 0
+tmpfs /var/tmp tmpfs rw,nosuid,nodev,relatime,size=65536k,uid=214273,gid=23950,inode64 0 0
+/dev/sda2 /etc/resolv.conf ext4 rw,relatime,stripe=32 0 0
+tmpfs /etc/passwd tmpfs rw,nosuid,relatime,size=65536k,uid=214273,gid=23950,inode64 0 0
+tmpfs /etc/group tmpfs rw,nosuid,relatime,size=65536k,uid=214273,gid=23950,inode64 0 0
+/dev/sda3 /sandbox ext4 rw,nosuid,nodev,relatime,stripe=32 0 0
+--- sandbox:
+total 4
+-rw-r--r-- 1 ihpc164h ihpc 6 Nov 20 00:48 hello.txt
+written
+hidden inside: /home/hpc/ihpc/ihpc164h
+hidden inside: /home/woody/ihpc/ihpc164h
+VISIBLE inside: /tmp
+--- env inside:
+APPTAINER_APPNAME=
+APPTAINER_BIND=/sandbox
+APPTAINER_COMMAND=exec
+APPTAINER_CONTAINER=/home/woody/ihpc/ihpc164h/void/images/base.sif
+APPTAINER_ENVIRONMENT=/.singularity.d/env/91-environment.sh
+APPTAINER_NAME=base.sif
+HOME=/home/hpc/ihpc/ihpc164h
+LANG=C
+LD_LIBRARY_PATH=/.singularity.d/libs
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PROMPT_COMMAND=PS1="Apptainer> "; unset PROMPT_COMMAND
+PS1=Apptainer> 
+PWD=/sandbox
+SINGULARITY_BIND=/sandbox
+SINGULARITY_CONTAINER=/home/woody/ihpc/ihpc164h/void/images/base.sif
+SINGULARITY_ENVIRONMENT=/.singularity.d/env/91-environment.sh
+SINGULARITY_NAME=base.sif
+
+===== 2. network interfaces (no connections made) =====
+--- default:
+eth0
+lo
+--- --net --network none:
+[91mERROR  : Failed to create network namespace: maximum number of network namespaces exceeded, check /proc/sys/user/max_net_namespaces
+[0mNETWORK NONE: refused (exit 1)
+
+===== 3. module load inside (option A) =====
+MODULESHOME=/opt/modules
+LMOD_CMD=
+MODULEPATH=/opt/modules/modulefiles/testcluster:/apps/SPACK/0.21.0/share/spack/modules/linux-ubuntu24.04-neoverse_v2:/apps/SPACK/0.21.0/share/spack/modules/linux-ubuntu22.04-neoverse_v2:/apps/modulefiles
+binds: --bind /opt/modules:/opt/modules:ro --bind /opt/modules/modulefiles/testcluster:/opt/modules/modulefiles/testcluster:ro --bind /apps/SPACK/0.21.0/share/spack/modules/linux-ubuntu24.04-neoverse_v2:/apps/SPACK/0.21.0/share/spack/modules/linux-ubuntu24.04-neoverse_v2:ro --bind /apps/SPACK/0.21.0/share/spack/modules/linux-ubuntu22.04-neoverse_v2:/apps/SPACK/0.21.0/share/spack/modules/linux-ubuntu22.04-neoverse_v2:ro --bind /apps/modulefiles:/apps/modulefiles:ro
+/usr/bin/bash: line 2: /opt/modules/init/bash: No such file or directory
+MODULE LOAD FAILED (exit 1)
+
+===== 4. ghost processes =====
+--- a) container exits normally, children were backgrounded:
+started
+left over:
+none
+--- b) container killed (TERM) while running:
+left over:
+none
+--- c) comparison without --containall (no PID namespace):
+started
+INFO:    Terminating squashfuse_ll after timeout
+INFO:    Timeouts can be caused by a running background process
+left over:
+7763 sleep 9996
+
+===== 5. deadline signal (--signal=B:USR1@420, arrives ~3 min into the job) =====
+USR1 received at 00:51:46
+SIGNAL: received
+
+===== done =====
+Fri Nov 20 12:51:46 AM CET 2026

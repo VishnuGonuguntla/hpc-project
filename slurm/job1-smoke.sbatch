@@ -41,7 +41,7 @@ done
 command -v apptainer >/dev/null || module load apptainer
 # --workdir puts each container's /tmp on node disk instead of a 64 MiB tmpfs (probe 158794)
 scratch=$(mktemp -d -p "${TMPDIR:-/tmp}" void-smoke.XXXX)
-mkdir -p "$run" "$scratch/vllm" "$scratch/proxy" "$scratch/agent"
+mkdir -p "$run" "$scratch/vllm/home" "$scratch/proxy" "$scratch/agent"
 echo "run folder: $run"
 
 finish() {  # stop everything (the PID namespace takes the children along), then write the manifest
@@ -70,9 +70,11 @@ check() {  # check <name> <command...>: record PASS/FAIL, keep going
 key=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
 
 echo "===== vLLM $VLLM_TAG, $MODEL_NAME"
+# own writable $HOME: vLLM, FlashInfer and Triton write caches under ~ (job 161577 failed on read-only /home/hpc)
 APPTAINERENV_VLLM_API_KEY=$key APPTAINERENV_HF_HUB_OFFLINE=1 APPTAINERENV_VLLM_NO_USAGE_STATS=1 \
-APPTAINERENV_DO_NOT_TRACK=1 APPTAINERENV_XDG_CACHE_HOME=/tmp/cache APPTAINERENV_TRITON_CACHE_DIR=/tmp/triton \
-  apptainer exec --nv --cleanenv --containall --workdir "$scratch/vllm" --bind "$model_dir:/model:ro" \
+APPTAINERENV_DO_NOT_TRACK=1 \
+  apptainer exec --nv --cleanenv --containall --workdir "$scratch/vllm" --home "$scratch/vllm/home:/home/void" \
+  --bind "$model_dir:/model:ro" \
   "$vllm_sif" vllm serve /model --served-model-name "$MODEL_NAME" --host 127.0.0.1 --port 8000 \
   --max-model-len 32768 --enable-auto-tool-choice --tool-call-parser hermes \
   > "$run/vllm.log" 2>&1 &
@@ -95,7 +97,7 @@ for _ in $(seq 180); do
   sleep 5 & wait $!  # wait, not sleep, so USR1 is handled at once
 done
 check "vllm up after $(( $(date +%s) - started )) s" test $ready = 1
-[ $ready = 1 ] || { tail -40 "$run/vllm.log"; exit 1; }
+[ $ready = 1 ] || { grep -m1 -A40 -E "Traceback|Error" "$run/vllm.log"; exit 1; }  # first error, not the last lines
 
 echo "===== checks"
 models=$(curl -s -m 30 -H "Authorization: Bearer void" http://127.0.0.1:8400/v1/models)

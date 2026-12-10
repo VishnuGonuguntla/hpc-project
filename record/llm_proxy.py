@@ -7,9 +7,14 @@ Anthropic-style APIs both work:
 One line per request in the log: timings (t_start, t_first_byte, t_end), method, path, status,
 request headers (secrets removed) and body, and the raw response text. Nothing is interpreted
 here; tokens and turns are extracted later from the raw data.
+
+If UPSTREAM_API_KEY is set, the client's credentials are replaced by `Authorization: Bearer <key>`,
+so only the proxy can reach a model server started with that key (vLLM --api-key). The key comes
+from the environment, never the command line, and is never logged.
 """
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -35,7 +40,7 @@ def _body(raw: bytes):
         return raw.decode(errors="replace")
 
 
-def make_app(upstream: str, log_path: str) -> Starlette:
+def make_app(upstream: str, log_path: str, upstream_key: str | None = None) -> Starlette:
     client = httpx2.AsyncClient(base_url=upstream, timeout=None)  # generations can take minutes
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "a")
@@ -51,9 +56,13 @@ def make_app(upstream: str, log_path: str) -> Starlette:
         record["request_headers"] = {k: v for k, v in request.headers.items()
                                      if k not in SECRET_HEADERS | NOT_FORWARDED}
         record["request"] = _body(raw)
+        headers = {k: v for k, v in request.headers.items() if k not in NOT_FORWARDED}
+        if upstream_key:
+            headers = {k: v for k, v in headers.items() if k not in SECRET_HEADERS}
+            headers["authorization"] = f"Bearer {upstream_key}"
         upstream_req = client.build_request(
             request.method, request.url.path, params=request.query_params, content=raw,
-            headers={k: v for k, v in request.headers.items() if k not in NOT_FORWARDED})
+            headers=headers)
         try:
             resp = await client.send(upstream_req, stream=True)
         except httpx2.HTTPError as e:
@@ -88,7 +97,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8400)
     parser.add_argument("--log", required=True, help="JSONL file to append records to")
     args = parser.parse_args()
-    uvicorn.run(make_app(args.upstream, args.log), host="127.0.0.1", port=args.port,
+    uvicorn.run(make_app(args.upstream, args.log, os.environ.get("UPSTREAM_API_KEY")), host="127.0.0.1", port=args.port,
                 log_level="warning")
 
 

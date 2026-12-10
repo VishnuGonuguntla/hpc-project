@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -56,7 +57,10 @@ async def fake_model(request):
 
 
 @pytest.fixture
-def proxy(tmp_path):
+def proxy(tmp_path, request):
+    """Fake model + proxy; parametrize indirectly with an UPSTREAM_API_KEY to set it."""
+    key = getattr(request, "param", None)
+    env = os.environ | ({"UPSTREAM_API_KEY": key} if key else {})
     up_port, proxy_port = free_port(), free_port()
     upstream = uvicorn.Server(uvicorn.Config(
         Starlette(routes=[Route("/v1/chat/completions", fake_model, methods=["POST"])]),
@@ -64,7 +68,7 @@ def proxy(tmp_path):
     threading.Thread(target=upstream.run, daemon=True).start()
     log = tmp_path / "llm.jsonl"
     proc = subprocess.Popen([sys.executable, str(PROXY), "--upstream", f"http://127.0.0.1:{up_port}",
-                             "--port", str(proxy_port), "--log", str(log)])
+                             "--port", str(proxy_port), "--log", str(log)], env=env)
     try:
         wait_for_port(up_port)
         wait_for_port(proxy_port)
@@ -96,6 +100,15 @@ def test_proxy_streams_unbuffered_and_records(proxy):
     assert record["response"] == expected.decode()
     assert record["t_start"] <= record["t_first_byte"] < record["t_end"]
     assert record["t_end"] - record["t_first_byte"] >= 2 * CHUNK_PAUSE - 0.05
+    assert "secret-123" not in log.read_text()
+
+
+@pytest.mark.parametrize("proxy", ["secret-123"], indirect=True)
+def test_proxy_replaces_client_key_with_upstream_key(proxy):
+    url, log = proxy
+    resp = httpx2.post(f"{url}/v1/chat/completions", json={"model": "m"},
+                       headers={"Authorization": "Bearer void"})
+    assert "auth_ok=True" in resp.text  # the model server got the proxy's key, not the client's
     assert "secret-123" not in log.read_text()
 
 

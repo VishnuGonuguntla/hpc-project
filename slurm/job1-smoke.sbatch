@@ -41,7 +41,7 @@ done
 command -v apptainer >/dev/null || module load apptainer
 # --workdir puts each container's /tmp on node disk instead of a 64 MiB tmpfs (probe 158794)
 scratch=$(mktemp -d -p "${TMPDIR:-/tmp}" void-smoke.XXXX)
-mkdir -p "$run" "$scratch/vllm/home" "$scratch/proxy" "$scratch/agent"
+mkdir -p "$run" "$scratch/vllm/home" "$scratch/proxy" "$scratch/agent/home"
 echo "run folder: $run"
 
 finish() {  # stop everything (the PID namespace takes the children along), then write the manifest
@@ -115,8 +115,12 @@ check "vLLM refuses calls without the key (got $direct)" test "$direct" = 401
 check "llm.jsonl has one line per request" test "$(wc -l < "$run/llm.jsonl")" -eq 2
 check "key not in llm.jsonl" bash -c "! grep -qF '$key' '$run/llm.jsonl'"
 
-A=(apptainer exec --cleanenv --containall --workdir "$scratch/agent" "$agent_sif")
-check "agent image: no internet" bash -c "! ${A[*]} curl -sS -m 5 -o /dev/null https://pypi.org"
+A=(apptainer exec --cleanenv --containall --workdir "$scratch/agent" --home "$scratch/agent/home:/home/void" "$agent_sif")
+# 000 = no connection; anything else is an HTTP answer from outside the node
+for url in https://pypi.org https://huggingface.co http://example.com; do
+  code=$("${A[@]}" curl -s -m 5 -o /dev/null -w '%{http_code}' "$url")
+  check "agent image: no internet ($url -> ${code:-none})" test "${code:-000}" = 000
+done
 check "agent image: no Slurm commands" bash -c "! ${A[*]} sh -c 'command -v sbatch srun squeue'"
 
 echo "===== versions"

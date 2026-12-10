@@ -24,7 +24,9 @@ images=$root/images/$arch
 pydeps=$root/pydeps/$arch
 model_dir=$root/models/${MODEL##*/}
 export APPTAINER_CACHEDIR=$root/apptainer-cache
-mkdir -p "$images" "$root/pi" "$root/models" "$root/tools" "$APPTAINER_CACHEDIR"
+# images are unpacked here while the .sif is built (>10 GB for vLLM); the default /tmp is too small
+export APPTAINER_TMPDIR=$root/apptainer-tmp
+mkdir -p "$images" "$root/pi" "$root/models" "$root/tools" "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"
 step() { printf '\n===== %s =====\n' "$*"; }
 
 command -v apptainer >/dev/null || module load apptainer

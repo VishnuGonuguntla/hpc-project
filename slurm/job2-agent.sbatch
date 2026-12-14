@@ -52,11 +52,8 @@ scratch=$(mktemp -d -p "${TMPDIR:-/tmp}" void-agent.XXXX)
 mkdir -p "$run/sandbox" "$run/session" "$run/pi-config" "$scratch/vllm/home" "$scratch/proxy" "$scratch/agent/home"
 echo "run folder: $run"
 
-finish() {  # stop everything (the PID namespace takes the children along), then write the manifest
+finish() {  # write the manifest first, then stop everything (the PID namespace takes the children along)
   trap - EXIT USR1
-  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
-  for p in "${pids[@]}"; do wait "$p" 2>/dev/null; done
-  rm -rf "$scratch"
   cat > "$run/manifest.json" <<EOF
 {"job": "$SLURM_JOB_ID", "kind": "agent", "status": "$status", "task": "$TASK",
  "passed": ${passed:-null}, "pi_exit": ${pi_rc:-null}, "internet": "$internet",
@@ -65,6 +62,11 @@ finish() {  # stop everything (the PID namespace takes the children along), then
  "pi": "$(grep -m1 '"version"' "$root/pi/node_modules/@earendil-works/pi-coding-agent/package.json" | tr -dc '0-9.')",
  "started": $started, "ended": $(date +%s), "job_end_time": "${SLURM_JOB_END_TIME:-}"}
 EOF
+  # bounded stop: vLLM ignored TERM while still starting and wait hung until the walltime (job 161832)
+  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
+  for _ in $(seq 30); do kill -0 "${pids[@]}" 2>/dev/null || break; sleep 1; done
+  for p in "${pids[@]}"; do kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
+  rm -rf "$scratch"
   echo "status: $status, passed: ${passed:-null}"
 }
 trap finish EXIT

@@ -44,17 +44,19 @@ scratch=$(mktemp -d -p "${TMPDIR:-/tmp}" void-smoke.XXXX)
 mkdir -p "$run" "$scratch/vllm/home" "$scratch/proxy" "$scratch/agent/home"
 echo "run folder: $run"
 
-finish() {  # stop everything (the PID namespace takes the children along), then write the manifest
+finish() {  # write the manifest first, then stop everything (the PID namespace takes the children along)
   trap - EXIT USR1
-  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
-  for p in "${pids[@]}"; do wait "$p" 2>/dev/null; done
-  rm -rf "$scratch"
   cat > "$run/manifest.json" <<EOF
 {"job": "$SLURM_JOB_ID", "kind": "smoke", "status": "$status", "failed_checks": $fails,
  "node": "$(hostname)", "arch": "$arch", "vllm_tag": "$VLLM_TAG",
  "model": "$MODEL_NAME", "model_revision": "$(cat "$model_dir/REVISION")",
  "started": $started, "ended": $(date +%s), "job_end_time": "${SLURM_JOB_END_TIME:-}"}
 EOF
+  # bounded stop: vLLM ignored TERM while still starting and wait hung until the walltime (job 161832)
+  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
+  for _ in $(seq 30); do kill -0 "${pids[@]}" 2>/dev/null || break; sleep 1; done
+  for p in "${pids[@]}"; do kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
+  rm -rf "$scratch"
   echo "status: $status ($fails failed checks)"
 }
 trap finish EXIT

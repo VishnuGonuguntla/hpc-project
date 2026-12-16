@@ -1,0 +1,10 @@
+# Recipe for the sandbox container: only a compiler and Python.
+# Agents run code that nobody has reviewed, so they run in here,
+# without access to your home directory or SSH keys.
+Bootstrap: docker
+From: ubuntu:24.04
+
+%post
+    apt-get update
+    apt-get install -y --no-install-recommends gcc libc6-dev python3
+    rm -rf /var/lib/apt/lists/*

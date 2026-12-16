@@ -1,0 +1,5 @@
+# Hugging Face model           extra vLLM options (how to read this model's tool calls)
+# Documented by vLLM for Qwen2.5. Not documented for Qwen3-4B and Granite 3.3: check these in the first run.
+Qwen/Qwen3-4B                  --tool-call-parser hermes --reasoning-parser qwen3
+ibm-granite/granite-3.3-2b-instruct  --tool-call-parser granite
+Qwen/Qwen2.5-7B-Instruct       --tool-call-parser hermes

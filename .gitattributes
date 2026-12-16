@@ -1,0 +1,7 @@
+# Linux needs LF line endings, even if the file was edited on Windows
+*.sh text eol=lf
+*.sbatch text eol=lf
+*.def text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+cluster/models.txt text eol=lf

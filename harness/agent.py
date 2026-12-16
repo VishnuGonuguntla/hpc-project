@@ -264,7 +264,8 @@ def main():
     p.add_argument("--mode", choices=["native", "text"], default="native")
     p.add_argument("--repeats", type=int, default=1, help="LLMs are random: repeat to see how much")
     p.add_argument("--max-steps", type=int, default=12)
-    p.add_argument("--max-tokens", type=int, default=2048, help="limit for one model reply")
+    p.add_argument("--max-tokens", type=int, default=8192,
+                   help="limit for one model reply; thinking models need a lot")
     p.add_argument("--temperature", type=float, default=0.2)
     p.add_argument("--out", type=Path, default=ROOT / "results")
     args = p.parse_args()

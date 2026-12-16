@@ -72,21 +72,38 @@ python harness/summarize.py
 |---|---|
 | solved | Passed all tests |
 | correct | Changed the code and the results are right, maybe not fast enough |
-| speedup | Serial time / time with 4 threads (`jacobi2d` only, otherwise `nan`) |
+| speedup | Serial time / time with 4 threads (`jacobi2d` only) |
 | steps | Number of model replies |
-| invalid | Tool calls with wrong names or arguments |
+| toolerr | Failed tool calls. Our harness: wrong name or arguments. Pi: every error, also a command that fails. |
 | lost | Replies that the *server* dropped because it could not parse them |
+| cut | Replies that hit the token limit, often while still thinking |
 | nudges | Times the harness had to say "continue" |
 | ctx | Largest prompt in tokens; compare it with the server's context size |
 | tok/s | Output speed |
 
 Outcomes: `solved`, `max_steps` (ran out of steps), `stopped_early` (no usable answer three times), `unstable` (passed once, then failed), `api_error`.
 
+A `-` means that the value was not recorded.
+
+### Runs from the `node` branch
+
+The table also reads the runs that the `node` branch records on the cluster with the Pi agent. Give it one or more folders:
+
+```bash
+python3 harness/summarize.py $WORK/void/runs results
+```
+
+It uses `manifest.json` (task, model, passed), `llm.jsonl` (every model reply) and `pi.jsonl` (tool calls). The `mode` column then shows `pi`. Runs without a manifest are still running or were killed; they are listed but not counted in `solved`. Runs of the `pipeline` branch work too.
+
+Be careful when you compare Pi with our harness: the prompts and tools differ. `sec` is the time from the first model request to the last reply for Pi, but includes compiling and testing for our harness.
+
+### Files of our own harness
+
 Every run has its own folder in `results/` with `trace.jsonl` (every reply and tool output), `run.json` (the numbers) and the final `jacobi.c`. Read the traces; that is where the behaviour is.
 
 ## First results (laptop, RTX 4050 6 GB, Ollama, 16 December 2026)
 
-`sum_even`: qwen3-4b-12k solved it in both modes, one run each (native: 3 steps, 186 s; text: 1 step, 31 s).
+`sum_even`: qwen3-4b-12k solved it in both modes (first runs: native 3 steps, 186 s; text 1 step, 31 s). With a limit of 2048 tokens per reply, a native run failed: the model was cut off while thinking. The default is now 8192.
 
 `jacobi2d`:
 

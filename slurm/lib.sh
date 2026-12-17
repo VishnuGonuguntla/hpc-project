@@ -187,7 +187,7 @@ run_check() {  # run_check <task>: tasks/<task>/check.py on the sandbox; sets pa
   echo "===== check"
   # time limit: a hanging check would also hold off the stop signal
   timeout -k 10 120 apptainer exec --cleanenv --containall --bind "$repo/tasks/$1:/task:ro" \
-    --bind "$out/sandbox:/sandbox:ro" "$tools_sif" python3 /task/check.py /sandbox | tee "$out/check.txt"
+    --bind "$out/sandbox:/sandbox:ro" --pwd /sandbox "$tools_sif" python3 /task/check.py /sandbox | tee "$out/check.txt"
   [ "${PIPESTATUS[0]}" = 0 ] && passed=true || passed=false
 }
 

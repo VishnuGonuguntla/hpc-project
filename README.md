@@ -1,53 +1,38 @@
 # void-agents (branch `node`)
 
-Run an open AI coding agent (Pi) on an HPC GPU node, next to its own model server (vLLM), in one
-Slurm job, and record every model request it makes.
+A coding agent (Pi today) and an inference engine (vLLM today) run in one Slurm job on an HPC GPU node. Our proxy
+records every model request.
 
 ```
-sbatch slurm/job2-agent.sbatch  one node, one GPU, fixed walltime
-├─ vLLM container (--nv)        127.0.0.1, port and API key per job, offline
-├─ record/llm_proxy.py          127.0.0.1 -> vLLM, holds the key, has its own client key, writes llm.jsonl
-└─ Pi container (--containall)  only /sandbox writable, model = the proxy
--> $WORK/void/runs/<jobid>/
+engine (GPU) <- record/llm_proxy.py -> llm.jsonl <- agent (CPU, only /sandbox writable)
 ```
 
-The agent sees only its sandbox, cannot see or stop the other processes, and reaches the model
-only through the proxy. Everything stops a fixed time before the walltime; the run is then marked
-`timeout`.
-
-The earlier MCP setup (agent on a laptop, cluster reached over MCP) is on branch `pipeline`.
-
-## Files
-
-| Path | Contents |
-|---|---|
-| `record/llm_proxy.py` | LLM proxy: forwards any path, streams unbuffered, one JSONL line per request |
-| `record/test_record.py` | proxy tests: `uv run pytest` |
-| `slurm/test_jobs.py` | deadline test of job 2 with a fake `apptainer` (same command) |
-| `slurm/setup.sh` | one-time downloads on a frontend: images, Pi, proxy dependencies, model |
-| `slurm/common.sh` | shared part of the jobs: paths, cleanup + manifest, vLLM + proxy |
-| `slurm/job1-smoke.sbatch` | Job 1: vLLM + proxy checks, no agent |
-| `slurm/job2-agent.sbatch` | Job 2: Pi solves `tasks/<TASK>`, `check.py` decides `passed` |
-| `slurm/agent.md` | system prompt addition for Pi (its environment and rules) |
-| `tasks/hello-edit/` | smallest task: prompt, starting files, `check.py` |
-
-## Setup
-
-On an AlmaLinux frontend (e.g. Woody), with the CPU type of the GPU node:
+## Setup (once, on a frontend)
 
 ```bash
-bash slurm/setup.sh arm64     # gracehop1 (Testcluster)
-bash slurm/setup.sh amd64     # TinyGPU / Alex
+bash slurm/setup.sh amd64     # TinyGPU, blackultra1;  arm64 for gracehop1
 ```
 
-Everything goes to `$WORK/void`; `setup-<arch>.txt` records versions and image checksums.
+Engine, agent, model and versions are set in `slurm/config.env`. Everything goes to `$WORK/void`.
 
-## Run
-
-From the repo root; results in `$WORK/void/runs/<jobid>/`. Pick a GPU node:
+## Run (from the repo root)
 
 ```bash
-sbatch -w blackultra1 slurm/job1-smoke.sbatch                 # Testcluster (no GPU gres there)
-sbatch -p a100 --gres=gpu:a100:1 slurm/job2-agent.sbatch      # TinyGPU
-sbatch -p a100 --gres=gpu:a100:1 --time=00:08:00 slurm/job2-agent.sbatch   # deadline test -> status timeout
+sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch agent hello-edit   # agent solves tasks/hello-edit
+sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch smoke              # check engine + proxy only
+sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch serve              # engine only, until the deadline
+srun --jobid=<jobid> --overlap bash slurm/agent.sh hello-edit        # agent in a running serve job
 ```
+
+On the Testcluster, use `-w <node>` instead of `-p/--gres`. Every run gets its own folder in
+`$WORK/void/results/<date>_<time>_<jobid>_<agent>_<engine>_<model>_<task>_<rand>/` with
+`manifest.json` (status ok, failed or timeout; passed; versions; node; GPU; commit), `llm.jsonl`,
+`agent.jsonl`, the logs and the sandbox. Query them with DuckDB:
+`select * from read_json('results/*/manifest.json')`.
+
+New engine or agent: add a case in `slurm/lib.sh` (`start_engine`, `run_agent`) and in
+`slurm/setup.sh` (`install_engine`, `install_agent`).
+
+A task is `tasks/<name>/` with `prompt.md`, `files/` and `check.py`.
+
+Tests: `uv run pytest`.

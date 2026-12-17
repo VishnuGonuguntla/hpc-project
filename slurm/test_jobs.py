@@ -1,4 +1,4 @@
-"""Run the job 2 script here with a fake apptainer; the real containers need a GPU node."""
+"""Run slurm/run.sbatch here with a fake apptainer; the real containers need a GPU node."""
 import json
 import os
 import signal
@@ -33,8 +33,9 @@ def alive(pid):
 
 def test_deadline_writes_manifest_and_stops_everything(tmp_path):
     root, bin_dir, scratch = tmp_path / "void", tmp_path / "bin", tmp_path / "scratch"
-    for f in [f"images/{ARCH}/vllm-v0.26.0.sif", f"images/{ARCH}/node22.sif", "models/Qwen3-4B/REVISION",
-              f"pydeps/{ARCH}/httpx2", "pi/node_modules/@earendil-works/pi-coding-agent/package.json"]:
+    for f in [f"images/{ARCH}/vllm-v0.26.0.sif", f"images/{ARCH}/node22.sif", f"images/{ARCH}/python3.12.sif",
+              "models/Qwen3-4B/REVISION", f"pydeps/{ARCH}/httpx2",
+              "agents/pi-1.4.0/node_modules/@earendil-works/pi-coding-agent/package.json"]:
         (root / f).parent.mkdir(parents=True, exist_ok=True)
         (root / f).write_text('"version": "1.4.0"\n' if f.endswith(".json") else "abc\n")
     bin_dir.mkdir()
@@ -45,16 +46,20 @@ def test_deadline_writes_manifest_and_stops_everything(tmp_path):
         (bin_dir / name).chmod(0o755)
     env = os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "WORK": str(tmp_path), "TMPDIR": str(scratch),
                         "SLURM_SUBMIT_DIR": str(REPO), "SLURM_JOB_ID": "42"}
-    pids, manifest = tmp_path / "pids", root / "runs/42/manifest.json"
+    pids = tmp_path / "pids"
 
-    job = subprocess.Popen(["bash", str(REPO / "slurm/job2-agent.sbatch")], env=env)
+    job = subprocess.Popen(["bash", str(REPO / "slurm/run.sbatch"), "agent", "hello-edit"], env=env)
     try:
-        wait_until(lambda: pids.exists() and len(pids.read_text().split()) == 2)  # vLLM and proxy
+        wait_until(lambda: pids.exists() and len(pids.read_text().split()) == 1)  # the engine, never ready
         job.send_signal(signal.SIGUSR1)
-        wait_until(lambda: manifest.exists() and manifest.read_text().endswith("}\n"))
+        wait_until(lambda: len(list(root.glob("results/*/manifest.json"))) == 1)
+        manifest = next(root.glob("results/*/manifest.json"))
+        wait_until(lambda: manifest.read_text().endswith("}\n"))
         job.send_signal(signal.SIGUSR1)  # a second signal must not break the cleanup
         job.wait(timeout=20)
-        assert json.loads(manifest.read_text())["status"] == "timeout"
+        m = json.loads(manifest.read_text())
+        assert (m["status"], m["agent"], m["engine"], m["task"], m["job"]) == ("timeout", "pi", "vllm", "hello-edit", "42")
+        assert manifest.parent.name.rsplit("_", 1)[0].endswith("_42_pi_vllm_Qwen3-4B_hello-edit")
         assert list(scratch.iterdir()) == []
         assert not any(alive(int(p)) for p in pids.read_text().split())
     finally:

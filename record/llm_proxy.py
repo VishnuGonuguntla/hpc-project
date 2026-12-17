@@ -88,10 +88,10 @@ def make_app(upstream: str, log_path: str, upstream_key: str | None = None,
                     yield chunk
             except httpx2.HTTPError as e:
                 record["error"] = repr(e)
-            finally:
-                await resp.aclose()
+            finally:  # write first: a client that disconnects can cancel the aclose
                 write(record | {"t_end": time.time(),
                                 "response": b"".join(chunks).decode(errors="replace")})
+                await resp.aclose()
 
         headers = {k: v for k, v in resp.headers.items() if k.lower() not in NOT_RETURNED}
         return StreamingResponse(stream(), status_code=resp.status_code, headers=headers)

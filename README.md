@@ -4,7 +4,7 @@ Run an open AI coding agent (Pi) on an HPC GPU node, next to its own model serve
 Slurm job, and record every model request it makes.
 
 ```
-sbatch slurm/void.sbatch      one node, one GPU, fixed walltime
+sbatch slurm/job2-agent.sbatch  one node, one GPU, fixed walltime
 ├─ vLLM container (--nv)        127.0.0.1:8000, per-job API key, offline
 ├─ record/llm_proxy.py          127.0.0.1:8400 -> vLLM, holds the key, writes llm.jsonl
 └─ Pi container (--containall)  only /sandbox writable, model = the proxy
@@ -24,7 +24,10 @@ The earlier MCP setup (agent on a laptop, cluster reached over MCP) is on branch
 | `record/llm_proxy.py` | LLM proxy: forwards any path, streams unbuffered, one JSONL line per request |
 | `record/test_record.py` | proxy tests: `uv run pytest` |
 | `slurm/setup.sh` | one-time downloads on a frontend: images, Pi, proxy dependencies, model |
-| `slurm/probe.sbatch` | probe of what Apptainer allows on a compute node; result in `void-probe-158794.out` |
+| `slurm/common.sh` | shared part of the jobs: paths, cleanup + manifest, vLLM + proxy |
+| `slurm/job1-smoke.sbatch` | Job 1: vLLM + proxy checks, no agent |
+| `slurm/job2-agent.sbatch` | Job 2: Pi solves `tasks/<TASK>`, `check.py` decides `passed` |
+| `slurm/agent.md` | system prompt addition for Pi (its environment and rules) |
 | `tasks/hello-edit/` | smallest task: prompt, starting files, `check.py` |
 
 ## Setup
@@ -37,3 +40,13 @@ bash slurm/setup.sh amd64     # TinyGPU / Alex
 ```
 
 Everything goes to `$WORK/void`; `setup-<arch>.txt` records versions and image checksums.
+
+## Run
+
+From the repo root; results in `$WORK/void/runs/<jobid>/`. Pick a GPU node:
+
+```bash
+sbatch -w blackultra1 slurm/job1-smoke.sbatch                 # Testcluster (no GPU gres there)
+sbatch -p a100 --gres=gpu:a100:1 slurm/job2-agent.sbatch      # TinyGPU
+sbatch -p a100 --gres=gpu:a100:1 --time=00:08:00 slurm/job2-agent.sbatch   # deadline test -> status timeout
+```

@@ -5,8 +5,8 @@ Slurm job, and record every model request it makes.
 
 ```
 sbatch slurm/job2-agent.sbatch  one node, one GPU, fixed walltime
-├─ vLLM container (--nv)        127.0.0.1:8000, per-job API key, offline
-├─ record/llm_proxy.py          127.0.0.1:8400 -> vLLM, holds the key, writes llm.jsonl
+├─ vLLM container (--nv)        127.0.0.1, port and API key per job, offline
+├─ record/llm_proxy.py          127.0.0.1 -> vLLM, holds the key, has its own client key, writes llm.jsonl
 └─ Pi container (--containall)  only /sandbox writable, model = the proxy
 -> $WORK/void/runs/<jobid>/
 ```
@@ -23,6 +23,7 @@ The earlier MCP setup (agent on a laptop, cluster reached over MCP) is on branch
 |---|---|
 | `record/llm_proxy.py` | LLM proxy: forwards any path, streams unbuffered, one JSONL line per request |
 | `record/test_record.py` | proxy tests: `uv run pytest` |
+| `slurm/test_jobs.py` | deadline test of job 2 with a fake `apptainer` (same command) |
 | `slurm/setup.sh` | one-time downloads on a frontend: images, Pi, proxy dependencies, model |
 | `slurm/common.sh` | shared part of the jobs: paths, cleanup + manifest, vLLM + proxy |
 | `slurm/job1-smoke.sbatch` | Job 1: vLLM + proxy checks, no agent |

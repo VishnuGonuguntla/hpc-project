@@ -37,7 +37,7 @@ probe_internet
 echo "===== agent: Pi on task $TASK"
 cp -r "$task_dir/files/." "$run/sandbox/"
 cat > "$run/pi-config/models.json" <<EOF
-{"providers": {"void": {"api": "openai-completions", "baseUrl": "http://127.0.0.1:8400/v1", "apiKey": "void",
+{"providers": {"void": {"api": "openai-completions", "baseUrl": "http://127.0.0.1:$proxy_port/v1", "apiKey": "$client_key",
   "models": [{"id": "$MODEL_NAME", "contextWindow": 32768, "reasoning": true}]}}}
 EOF
 # backup for the deadline signal: stop the agent STOP_BEFORE s before the walltime
@@ -63,6 +63,8 @@ esac
 echo "Pi exit code $pi_rc, $(wc -l < "$run/llm.jsonl") model requests"
 
 echo "===== check"
-apptainer exec --cleanenv --containall --bind "$task_dir:/task:ro" --bind "$run/sandbox:/sandbox:ro" \
+# time limit: a hanging check would also block the deadline signal
+timeout -k 10 120 \
+  apptainer exec --cleanenv --containall --bind "$task_dir:/task:ro" --bind "$run/sandbox:/sandbox:ro" \
   "$vllm_sif" python3 /task/check.py /sandbox | tee "$run/check.txt"
 [ "${PIPESTATUS[0]}" = 0 ] && passed=true || passed=false

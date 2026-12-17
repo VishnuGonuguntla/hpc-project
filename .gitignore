@@ -15,9 +15,9 @@ TODO.md
 .claude/
 .DS_Store
 
-# old MCP-era leftovers in local clones
-config/
-mcp_server/
+# secrets and personal profiles (SSH host, paths)
+.env
+config/**/*.local.toml
 
 # job output
 slurm/*.out

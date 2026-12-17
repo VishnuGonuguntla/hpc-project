@@ -11,10 +11,14 @@ here; tokens and turns are extracted later from the raw data.
 If UPSTREAM_API_KEY is set, the client's credentials are replaced by `Authorization: Bearer <key>`,
 so only the proxy can reach a model server started with that key (vLLM --api-key). The key comes
 from the environment, never the command line, and is never logged.
+
+If CLIENT_API_KEY is set, requests without `Authorization: Bearer <that key>` get a 401 and are not
+logged, so other users of a shared node cannot use the model or add lines to the log.
 """
 import argparse
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 
@@ -40,7 +44,8 @@ def _body(raw: bytes):
         return raw.decode(errors="replace")
 
 
-def make_app(upstream: str, log_path: str, upstream_key: str | None = None) -> Starlette:
+def make_app(upstream: str, log_path: str, upstream_key: str | None = None,
+             client_key: str | None = None) -> Starlette:
     client = httpx2.AsyncClient(base_url=upstream, timeout=None)  # generations can take minutes
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "a")
@@ -50,6 +55,9 @@ def make_app(upstream: str, log_path: str, upstream_key: str | None = None) -> S
         log.flush()
 
     async def proxy(request: Request):
+        sent = request.headers.get("authorization", "")
+        if client_key and not secrets.compare_digest(sent.encode(), f"Bearer {client_key}".encode()):
+            return JSONResponse({"error": "llm_proxy: wrong or missing client key"}, status_code=401)
         record = {"t_start": time.time(), "method": request.method, "path": request.url.path,
                   "query": request.url.query}
         raw = await request.body()
@@ -97,8 +105,8 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8400)
     parser.add_argument("--log", required=True, help="JSONL file to append records to")
     args = parser.parse_args()
-    uvicorn.run(make_app(args.upstream, args.log, os.environ.get("UPSTREAM_API_KEY")), host="127.0.0.1", port=args.port,
-                log_level="warning")
+    app = make_app(args.upstream, args.log, os.environ.get("UPSTREAM_API_KEY"), os.environ.get("CLIENT_API_KEY"))
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

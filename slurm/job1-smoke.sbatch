@@ -11,11 +11,12 @@ unset SLURM_EXPORT_ENV
 #   sbatch -w blackultra1 slurm/job1-smoke.sbatch                   # Testcluster (no GPU gres there)
 #   sbatch -p a100 --gres=gpu:a100:1 slurm/job1-smoke.sbatch        # TinyGPU
 # Checks: vLLM answers through the proxy, llm.jsonl gets a line per request, vLLM refuses calls
-# without the per-job key, the key is not logged, the agent image has no Slurm commands.
+# without the per-job key and the proxy without its client key, the key is not logged, the agent
+# image has no Slurm commands.
 # Results: $WORK/void/runs/<jobid>/ (checks.txt, manifest.json, versions.txt, llm.jsonl, vllm.log, proxy.log).
 
 source "$SLURM_SUBMIT_DIR/slurm/common.sh" || exit 1
-fails=0
+fails=null  # no checks ran yet
 manifest_extra() { echo "\"kind\": \"smoke\", \"failed_checks\": $fails,"; }
 
 check() {  # check <name> <command...>: record PASS/FAIL, keep going
@@ -24,25 +25,31 @@ check() {  # check <name> <command...>: record PASS/FAIL, keep going
   else echo "FAIL $name" | tee -a "$run/checks.txt"; fails=$((fails + 1)); fi
 }
 
+proxy_curl() { curl -s -H @<(printf 'Authorization: Bearer %s' "$client_key") "$@"; }  # key not in argv
+key_not_logged() { ! grep -qFf <(printf '%s' "$key") "$run/llm.jsonl"; }
+
 require
 begin
 start_model
+fails=0
 
 echo "===== checks"
-models=$(curl -s -m 30 -H "Authorization: Bearer void" http://127.0.0.1:8400/v1/models)
+models=$(proxy_curl -m 30 "http://127.0.0.1:$proxy_port/v1/models")
 check "models via proxy" grep -q "\"$MODEL_NAME\"" <<<"$models"
 
-chat=$(curl -sN -m 120 http://127.0.0.1:8400/v1/chat/completions -H "Authorization: Bearer void" \
+chat=$(proxy_curl -N -m 120 "http://127.0.0.1:$proxy_port/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d "{\"model\": \"$MODEL_NAME\", \"stream\": true, \"max_tokens\": 64,
        \"messages\": [{\"role\": \"user\", \"content\": \"Say hello in five words.\"}]}")
 check "streamed chat via proxy" grep -q 'data: \[DONE\]' <<<"$chat"
 
-direct=$(curl -s -m 30 -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/v1/models)
+direct=$(curl -s -m 30 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$vllm_port/v1/models")
 check "vLLM refuses calls without the key (got $direct)" test "$direct" = 401
+open=$(curl -s -m 30 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$proxy_port/v1/models")
+check "proxy refuses calls without the client key (got $open)" test "$open" = 401
 
 check "llm.jsonl has one line per request" test "$(wc -l < "$run/llm.jsonl")" -eq 2
-check "key not in llm.jsonl" bash -c "! grep -qF '$key' '$run/llm.jsonl'"
+check "key not in llm.jsonl" key_not_logged
 check "agent image: no Slurm commands" bash -c "! ${A[*]} $agent_sif sh -c 'command -v sbatch srun squeue'"
 probe_internet
 

@@ -58,9 +58,8 @@ async def fake_model(request):
 
 @pytest.fixture
 def proxy(tmp_path, request):
-    """Fake model + proxy; parametrize indirectly with an UPSTREAM_API_KEY to set it."""
-    key = getattr(request, "param", None)
-    env = os.environ | ({"UPSTREAM_API_KEY": key} if key else {})
+    """Fake model + proxy; parametrize indirectly with extra env vars (the API keys)."""
+    env = os.environ | getattr(request, "param", {})
     up_port, proxy_port = free_port(), free_port()
     upstream = uvicorn.Server(uvicorn.Config(
         Starlette(routes=[Route("/v1/chat/completions", fake_model, methods=["POST"])]),
@@ -103,13 +102,23 @@ def test_proxy_streams_unbuffered_and_records(proxy):
     assert "secret-123" not in log.read_text()
 
 
-@pytest.mark.parametrize("proxy", ["secret-123"], indirect=True)
+@pytest.mark.parametrize("proxy", [{"UPSTREAM_API_KEY": "secret-123"}], indirect=True)
 def test_proxy_replaces_client_key_with_upstream_key(proxy):
     url, log = proxy
     resp = httpx2.post(f"{url}/v1/chat/completions", json={"model": "m"},
                        headers={"Authorization": "Bearer void"})
     assert "auth_ok=True" in resp.text  # the model server got the proxy's key, not the client's
     assert "secret-123" not in log.read_text()
+
+
+@pytest.mark.parametrize("proxy", [{"UPSTREAM_API_KEY": "secret-123", "CLIENT_API_KEY": "client-1"}], indirect=True)
+def test_proxy_refuses_wrong_client_key(proxy):
+    url, log = proxy
+    for headers in ({}, {"Authorization": "Bearer void"}):
+        assert httpx2.post(f"{url}/v1/chat/completions", json={}, headers=headers).status_code == 401
+    assert log.read_text() == ""  # refused calls are not model requests
+    resp = httpx2.post(f"{url}/v1/chat/completions", json={}, headers={"Authorization": "Bearer client-1"})
+    assert "auth_ok=True" in resp.text and len(read_jsonl(log)) == 1
 
 
 def test_proxy_reports_unreachable_upstream(tmp_path):

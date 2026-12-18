@@ -35,4 +35,4 @@ New engine or agent: add a case in `slurm/lib.sh` (`start_engine`, `run_agent`) 
 
 A task is `tasks/<name>/` with `prompt.md`, `files/` and `check.py`.
 
-Tests: `uv run pytest`.
+How it all fits together: [docs/pipeline.md](docs/pipeline.md). Tests: `uv run pytest`.

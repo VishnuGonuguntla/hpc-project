@@ -22,3 +22,4 @@ config/**/*.local.toml
 # job output
 slurm/*.out
 runs/
+results/

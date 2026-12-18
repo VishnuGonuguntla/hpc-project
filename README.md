@@ -69,6 +69,9 @@ perf validate                    # just the invariants
 perf list
 ```
 
+In Apptainer containers on a laptop (harness image, vLLM on CPU or GPU, one-command
+benchmark): [laptop/README.md](laptop/README.md).
+
 Useful flags: `--set workload.output_len=256` overrides any spec field;
 `--no-collect` runs the load with the collectors off, so you can measure the
 harness's own cost.
@@ -466,6 +469,7 @@ written** — recording a per-chunk timestamp array is a small upstream change.
 | `perf/load/bench_serve.py` | `vllm bench serve` wrapper and result parser |
 | `docker/compose.cpu.yaml` | real vLLM on CPU, for pinning metric names |
 | `scripts/launch_vllm.sh` | UUID-pinned launch, topology and clock capture |
+| `laptop/` | Apptainer on a laptop: `perfstack.def`, `bench.sh` and a walkthrough |
 
 Orchestrator-agnostic by design: Slurm and Kubernetes specifics are confined to
 `perf/transport.py` and `perf/discovery.py` (Slurm = `SLURM_JOB_NODELIST` +

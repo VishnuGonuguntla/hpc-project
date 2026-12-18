@@ -1,6 +1,6 @@
 # How a run works
 
-We run a coding agent (Pi) next to an inference engine (vLLM) on one GPU node, inside one Slurm
+We run a coding agent (Pi, OpenCode or Codex) next to an inference engine (vLLM) on one GPU node, inside one Slurm
 job. A proxy between them logs every model request. Each run gets one results folder that DuckDB
 can query.
 
@@ -13,14 +13,14 @@ flowchart LR
   end
   subgraph W["$WORK/void (shared file system)"]
     I["images/&lt;arch&gt;/<br/>vllm-v0.26.0.sif<br/>node22.sif<br/>python3.12.sif"]
-    A["agents/pi-1.4.0/"]
+    A["agents/&lt;agent&gt;-&lt;version&gt;/"]
     M["models/Qwen3-4B/<br/>+ REVISION"]
     R["results/&lt;run_id&gt;/"]
   end
   subgraph N["GPU node (one Slurm job, no internet)"]
     E["engine container<br/>vLLM on GPU"]
     P["proxy container<br/>llm_proxy.py"]
-    G["agent container<br/>Pi on CPU, only /sandbox writable"]
+    G["agent container<br/>agent on CPU, only /sandbox writable"]
     C["check container<br/>tasks/&lt;task&gt;/check.py"]
   end
   S --> I & A & M
@@ -45,7 +45,7 @@ Re-running skips what is already there.
 |---|---|---|
 | Engine image | `images/<arch>/vllm-<tag>.sif` | vLLM with CUDA and PyTorch, about 8 GB |
 | Agent image | `images/<arch>/node22.sif` | Node.js, gcc, make, python3: the agent's tools |
-| Agent | `agents/pi-<version>/` | Pi from npm, mounted read-only into the agent container |
+| Agent | `agents/<agent>-<version>/` | the agent's npm package (for the node's CPU type), mounted read-only into the agent container |
 | Tools image | `images/<arch>/python3.12.sif` | small Python for the proxy and the task checks |
 | Proxy packages | `pydeps/<arch>/` | httpx2, starlette, uvicorn |
 | Model | `models/<name>/` | Hugging Face snapshot at a pinned commit (`REVISION`) |
@@ -53,6 +53,29 @@ Re-running skips what is already there.
 
 What is used is set in `slurm/config.env`: `ENGINE`, `ENGINE_TAG`, `ENGINE_ARGS`, `AGENT`,
 `AGENT_VERSION`, `MODEL`, `MAX_LEN`.
+
+### Agents
+
+```bash
+AGENT=opencode bash slurm/setup.sh amd64                                    # once per agent
+sbatch -p a100 --gres=gpu:a100:1 --export=NONE,AGENT=opencode slurm/run.sbatch agent hello-edit
+```
+
+| `AGENT` | npm package | API to the engine | Our prompt (`slurm/agent.md`) | Its state in `session/` |
+|---|---|---|---|---|
+| `pi` | `@earendil-works/pi-coding-agent` | `/v1/chat/completions` | `--append-system-prompt` | Pi's session files |
+| `opencode` | `opencode-ai` | `/v1/chat/completions` (`@ai-sdk/openai-compatible`) | `instructions` in `opencode.json` | `opencode/opencode.db` |
+| `codex` | `@openai/codex` | `/v1/responses` only (`wire_api = "chat"` was removed) | `developer_instructions` in `config.toml` | `codex/` (config, rollouts) |
+
+- The agents run without asking for permission (Apptainer is the sandbox): OpenCode `--auto`,
+  Codex `--dangerously-bypass-approvals-and-sandbox`.
+- Nothing is downloaded at run time: OpenCode gets `OPENCODE_DISABLE_MODELS_FETCH` and friends;
+  Codex `check_for_update_on_startup = false`, analytics off. Tested offline on a laptop.
+- OpenCode gets `--title`, else it asks the model for a session title (an extra request).
+- The client key reaches OpenCode and Codex only as `VOID_API_KEY` in the environment.
+- Codex warns "Model metadata for `Qwen3-4B` not found"; harmless, it then uses defaults.
+- `analyze.py` rebuilds tokens for `/v1/chat/completions` only; Codex runs get timings and the
+  engine's token counts, not `template_tokens` or `shared_prefix_tokens`.
 
 ## 2. One run, step by step
 
@@ -86,7 +109,7 @@ On the Testcluster, use `-w <node>` instead of `-p/--gres`. Submit from the repo
 | Mode | Starts | Does | Ends | Use it for |
 |---|---|---|---|---|
 | `smoke` | engine + proxy | 7 checks: the model answers, streaming works, both keys are enforced, `llm.jsonl` is complete, no key in the log, no Slurm in the agent image | after the checks (~3 min) | a new node, image or model |
-| `agent <task>` | engine + proxy + agent | Pi solves `tasks/<task>`, then `check.py` decides `passed` | after the check (~3-4 min) | one task per job |
+| `agent <task>` | engine + proxy + agent | the agent solves `tasks/<task>`, then `check.py` decides `passed` | after the check (~3-4 min) | one task per job |
 | `agent [-c N] [-r R] <task>...` | engine, then `agent.sh` per task and repeat | each task R times (`-r`), N agents at once (`-c`); each run has its own proxy and folder, linked by `serve_run`; logs in `<batch run>/agents/` | when all are done, or the deadline (passed on to the agents: status `timeout`) | benchmarks: pass@k, load from N agents |
 | `serve` | engine only | writes `$WORK/void/endpoints/<jobid>.env`, then waits | at the deadline, `scancel` or Ctrl-C | many tasks on one engine start |
 
@@ -155,21 +178,33 @@ select filename, count(*) from read_json('results/*/llm.jsonl', filename=true) g
 ### Metrics: `record/analyze.py`
 
 ```bash
-uv run python record/analyze.py results/    # -> results/requests.parquet, results/runs.parquet
+uv run --extra analysis python record/analyze.py results/   # -> results/requests.parquet, results/runs.parquet
 ```
 
 | Table | One row per | Columns (besides run_id) |
 |---|---|---|
-| `requests.parquet` | model request | t_send/first_token/last_token/end, ttft_s, e2e_s, tpot_mean_s, itl_s (list), prompt_tokens, output_tokens, cached_tokens, reuse_possible_tokens, finish_reason, tool_calls, messages, success, http_status |
-| `runs.parquet` | run | the manifest, plus requests, token sums, cache_hit, reuse_possible, context_max, tool_calls, finish_length, wall_s, model_s (a request in flight), outside_model_s (tools, agent, human), TTFT p50/p95, ITL p50/p99 |
+| `requests.parquet` | model request | t_send/first_token/last_token/end, ttft_s, e2e_s, tpot_mean_s, itl_s (list), prompt_tokens, output_tokens, cached_tokens, template_tokens, shared_prefix_tokens, kept_prev_tokens, history_rewrite, finish_reason, tool_calls, tool_call_list, repeated_tool_calls, messages, success, http_status, engine_run |
+| `runs.parquet` | run | the manifest, plus requests, token sums, cache_hit, shared_prefix, history_rewrites, repeated_tool_calls, token_check_failed, context_max, tool_calls, finish_length, wall_s, model_s (a request in flight), outside_model_s (tools, agent, human), TTFT p50/p95, ITL p50/p99 |
 
 - **TTFT and ITL** come from the arrival time of every streamed event (the proxy's `chunks`).
-  Runs from before 2026-12-18 have no `chunks`, so these columns are empty for them.
+  Runs from before 2026-12-18 14:00 have no `chunks`, so these columns are empty for them.
+- **Tokens are rebuilt like vLLM does it:** the model's chat template and tokenizer (Hugging Face,
+  at the manifest's revision; downloaded once, so the first run needs internet). `template_tokens`
+  must equal vLLM's `prompt_tokens`; `token_check_failed` counts the requests where it does not.
+  Pi's `developer` messages count as `system`, as in vLLM.
 - **cached_tokens** (realized reuse): prompt tokens vLLM took from its prefix cache. Needs
-  `--enable-prompt-tokens-details` (in `ENGINE_ARGS`).
-- **reuse_possible_tokens** (possible reuse): estimated prompt tokens shared with an earlier
-  request of the run. The gap to `cached_tokens` is reuse the engine missed (eviction, or the
-  agent changed the start of its prompt).
+  `--enable-prompt-tokens-details` (in `ENGINE_ARGS`). vLLM caches whole blocks of 16 tokens, so
+  it is at most the shared prefix rounded down to 16.
+- **shared_prefix_tokens:** the longest token prefix shared with any earlier prompt to the same
+  engine (`engine_run` = the serve or batch run), so across agents too. `cached > shared`: the
+  engine also reused the tokens it generated, or a parallel agent's prompt got there first.
+  `cached < shared - 16`: the cache had evicted it.
+- **kept_prev_tokens / history_rewrite:** how much of the previous prompt of the same run is kept.
+  A rewrite means the agent or the chat template changed earlier context, and the cache misses
+  everything after that point. Example: Qwen3's template drops old reasoning at each new user
+  message (job 1922646: cached 1584 of 1917 tokens right after the user typed).
+- **repeated_tool_calls:** tool calls identical (name and arguments) to an earlier call of the
+  run. A high count means the agent is stuck in a loop (job 1922646: 29 of 36 calls).
 - Column names follow perf_stack's `REQUESTS` schema (`perf/ingest/schema.py`) where they overlap.
 - The proxy sets `stream_options.include_usage` on streamed requests that lack it, so every
   response carries token counts; such records list it in `injected`. Pi sets it itself.

@@ -19,11 +19,14 @@ case $ENGINE in
   vllm) engine_sif=$images/vllm-$ENGINE_TAG.sif ;;
   *) echo "FATAL: ENGINE=$ENGINE not supported"; exit 1 ;;
 esac
-case $AGENT in
-  pi) agent_sif=$images/node22.sif agent_dir=$root/agents/pi-$AGENT_VERSION
-      agent_ready=$agent_dir/node_modules/@earendil-works/pi-coding-agent/package.json ;;
+case $AGENT in  # npm package; all run in node22.sif (node, gcc, make, python3)
+  pi) agent_pkg=@earendil-works/pi-coding-agent ;;
+  opencode) agent_pkg=opencode-ai ;;
+  codex) agent_pkg=@openai/codex ;;
   *) echo "FATAL: AGENT=$AGENT not supported"; exit 1 ;;
 esac
+agent_sif=$images/node22.sif agent_dir=$root/agents/$AGENT-$AGENT_VERSION
+agent_ready=$agent_dir/node_modules/$agent_pkg/package.json
 
 require() {  # require [file...]: stop at once if setup.sh has not run
   local f
@@ -64,11 +67,13 @@ begin() {  # begin <mode> <task>: results folder $out, scratch, keys; on exit or
   commit=$(git -C "$repo" describe --always --dirty 2>/dev/null)
   trap finish EXIT
   trap 'status=timeout; echo "deadline signal at $(date +%T), stopping"; exit' USR1
-  trap 'status=stopped; echo "stopped (Ctrl-C or scancel) at $(date +%T)"; exit' INT TERM
+  trap stopped INT TERM
   # never on a command line: upstream_key engine <- proxy (agent.sh gets it from the serve job),
   # client_key proxy <- agent
   upstream_key=${upstream_key:-$(new_key)} client_key=$(new_key)
 }
+
+stopped() { status=stopped; echo "stopped (Ctrl-C or scancel) at $(date +%T)"; exit; }
 
 finish() {  # manifest first, then stop: TERM, up to 30 s, KILL (a starting vLLM ignores TERM)
   trap - EXIT
@@ -163,7 +168,8 @@ solve() {  # solve <task>: proxy, agent, check (if the task has one); status ok 
   wait_for proxy "$proxy_pid" proxy_up
   probe_internet
   run_agent "$1"
-  [ "$agent_rc" = 0 ] && status=ok
+  # chat: leaving the UI ends the run normally, whatever exit code the agent gives (Ctrl-C: 130)
+  [ "$agent_rc" = 0 ] || [ "$mode" = chat ] && status=ok
   [ -e "$repo/tasks/$1/check.py" ] && run_check "$1"
 }
 
@@ -172,29 +178,62 @@ run_agent() {  # run_agent <task>: agent edits a copy of tasks/<task>/files in $
   # out: $out/agent.jsonl (events), agent.stderr.log, session/
   # mode chat: the agent's own UI on this terminal, no prompt; the task (if any) only fills the sandbox
   local task_dir=$repo/tasks/$1 cfg=$scratch/agent-config  # cfg holds the client key: not in $out
-  local url=http://127.0.0.1:$proxy_port/v1 cmd headless
+  local url=http://127.0.0.1:$proxy_port/v1 bin=/opt/agent/node_modules/.bin cmd chat
   echo "===== $AGENT $AGENT_VERSION on task $1"
   mkdir -p "$out/sandbox" "$out/session" "$cfg"
   [ -d "$task_dir/files" ] && cp -r "$task_dir/files/." "$out/sandbox/"
   local mounts=(--bind "$out/sandbox:/sandbox" --bind "$out/session:/session" --bind "$cfg:/agent-config"
                 --bind "$agent_dir:/opt/agent:ro" --bind "$repo/slurm/agent.md:/void/agent.md:ro" --pwd /sandbox)
-  case $AGENT in  # cmd: the agent; headless: what turns it into one task without a UI
+  # the key only in the environment (opencode, codex) or in $cfg; the agent's state goes to /session
+  local -x APPTAINERENV_VOID_API_KEY=$client_key
+  case $AGENT in  # cmd: one task without a UI, JSON events on stdout (prompt appended); chat: the UI
     pi)
       cat > "$cfg/models.json" <<EOF
 {"providers": {"void": {"api": "openai-completions", "baseUrl": "$url", "apiKey": "$client_key",
   "models": [{"id": "$MODEL_NAME", "contextWindow": $MAX_LEN, "reasoning": true}]}}}
 EOF
       local -x APPTAINERENV_PI_CODING_AGENT_DIR=/agent-config
-      cmd=(/opt/agent/node_modules/.bin/pi --provider void --model "$MODEL_NAME"
-           --no-context-files --append-system-prompt /void/agent.md --session-dir /session)
-      headless=(--mode json) ;;
+      chat=("$bin/pi" --provider void --model "$MODEL_NAME"
+            --no-context-files --append-system-prompt /void/agent.md --session-dir /session)
+      cmd=("${chat[@]}" --mode json) ;;
+    opencode)  # Vercel AI SDK provider for any OpenAI-compatible server; chat/completions
+      cat > "$cfg/opencode.json" <<EOF
+{"provider": {"void": {"npm": "@ai-sdk/openai-compatible", "name": "void",
+  "options": {"baseURL": "$url", "apiKey": "{env:VOID_API_KEY}"},
+  "models": {"$MODEL_NAME": {"name": "$MODEL_NAME", "limit": {"context": $MAX_LEN, "output": 16384}}}}},
+ "model": "void/$MODEL_NAME", "instructions": ["/void/agent.md"], "autoupdate": false, "share": "disabled"}
+EOF
+      # no downloads at run time (the nodes have no internet), state (opencode.db) in /session
+      local -x APPTAINERENV_OPENCODE_CONFIG=/agent-config/opencode.json APPTAINERENV_XDG_DATA_HOME=/session \
+        APPTAINERENV_OPENCODE_DISABLE_MODELS_FETCH=1 APPTAINERENV_OPENCODE_DISABLE_AUTOUPDATE=1 \
+        APPTAINERENV_OPENCODE_DISABLE_LSP_DOWNLOAD=1 APPTAINERENV_OPENCODE_DISABLE_DEFAULT_PLUGINS=1 \
+        APPTAINERENV_OPENCODE_DISABLE_CLAUDE_CODE=1 APPTAINERENV_OPENCODE_DISABLE_EXTERNAL_SKILLS=1
+      chat=("$bin/opencode" -m "void/$MODEL_NAME")
+      # --title: no extra model request to name the session; --auto: no permission questions
+      cmd=("$bin/opencode" run --format json --auto --title task -m "void/$MODEL_NAME") ;;
+    codex)  # Codex speaks only the Responses API (vLLM: /v1/responses); Apptainer is the sandbox
+      mkdir -p "$out/session/codex"
+      { printf 'model = "%s"\nmodel_provider = "void"\nmodel_context_window = %s\n' "$MODEL_NAME" "$MAX_LEN"
+        printf 'check_for_update_on_startup = false\ndeveloper_instructions = %s\n' "'''"
+        cat "$repo/slurm/agent.md"
+        printf "%s\n\n[analytics]\nenabled = false\n\n" "'''"
+        printf '[model_providers.void]\nname = "void"\nbase_url = "%s"\n' "$url"
+        printf 'env_key = "VOID_API_KEY"\nwire_api = "responses"\n'
+      } > "$out/session/codex/config.toml"
+      local -x APPTAINERENV_CODEX_HOME=/session/codex
+      chat=("$bin/codex" --dangerously-bypass-approvals-and-sandbox -C /sandbox)
+      cmd=("$bin/codex" exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -C /sandbox) ;;
   esac
   if [ "$mode" = chat ]; then
-    box agent "${mounts[@]}" "$agent_sif" "${cmd[@]}"
+    # Ctrl-C belongs to the chat UI (job 1922646: it stopped the whole run); bash waits for the
+    # agent anyway and runs this no-op trap after it exits. scancel (TERM) still stops the run.
+    trap : INT
+    box agent "${mounts[@]}" "$agent_sif" "${chat[@]}"
     agent_rc=$?
+    trap stopped INT
   else
-    box agent "${mounts[@]}" "$agent_sif" "${cmd[@]}" "${headless[@]}" "$(cat "$task_dir/prompt.md")" \
-      > "$out/agent.jsonl" 2> "$out/agent.stderr.log" &
+    box agent "${mounts[@]}" "$agent_sif" "${cmd[@]}" "$(cat "$task_dir/prompt.md")" \
+      > "$out/agent.jsonl" 2> "$out/agent.stderr.log" < /dev/null &
     pids+=($!)
     wait $!
     agent_rc=$?

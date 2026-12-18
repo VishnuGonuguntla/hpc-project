@@ -1,8 +1,14 @@
 import json
 
+import numpy as np
 import pytest
 
-from record.analyze import analyze, common_prefix, events
+from record.analyze import analyze, chat_messages, common_prefix, events
+
+
+def char_tokens(model, revision):
+    """Stand-in for the Hugging Face tokenizer: one token per byte of the messages, no closing bracket."""
+    return lambda req: np.frombuffer(json.dumps(chat_messages(req))[:-1].encode(), dtype=np.uint8)
 
 
 def sse(*events):
@@ -30,7 +36,7 @@ def test_requests_and_run_tables(tmp_path):
     run.mkdir()
     first = [{"role": "user", "content": "fix hello.txt"}]
     r1 = sse(chunk({"role": "assistant", "content": ""}), chunk({"reasoning": "think"}),
-             chunk({"tool_calls": [{"id": "c1", "index": 0, "function": {"name": "bash"}}]}),
+             chunk({"tool_calls": [{"id": "c1", "index": 0, "function": {"name": "bash", "arguments": '{"cmd": '}}]}),
              chunk(finish="tool_calls"),
              chunk(usage={"prompt_tokens": 100, "completion_tokens": 3,
                           "prompt_tokens_details": {"cached_tokens": 0}}))
@@ -41,17 +47,19 @@ def test_requests_and_run_tables(tmp_path):
     lines = [record(1000.0, first, r1, [0.05, 0.2, 0.3, 0.31, 0.32, 0.33]),
              record(1002.0, second, r2, [0.1, 0.15, 0.16, 0.17, 0.18])]
     (run / "llm.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
-    (run / "manifest.json").write_text(json.dumps({"run_id": "run1", "mode": "agent", "passed": True}))
+    (run / "manifest.json").write_text(json.dumps({"run_id": "run1", "mode": "agent", "passed": True, "model": "m"}))
 
-    requests, runs = analyze(tmp_path)
+    requests, runs = analyze(tmp_path, char_tokens)
     a, b = requests.to_dict("records")
     assert a["ttft_s"] == 0.2 and a["itl_s"] == pytest.approx([0.1]) and a["tool_calls"] == 1
-    assert a["finish_reason"] == "tool_calls" and a["prompt_tokens"] == 100 and a["reuse_possible_tokens"] == 0
+    assert a["finish_reason"] == "tool_calls" and a["prompt_tokens"] == 100 and a["shared_prefix_tokens"] == 0
+    assert list(a["tool_call_list"]) == ['bash {"cmd": '] and a["history_rewrite"] is None
     assert b["ttft_s"] == 0.1 and b["tpot_mean_s"] == pytest.approx(0.05) and b["cached_tokens"] == 96
-    assert 0 < b["reuse_possible_tokens"] < 140  # shares tools and the first message with request 0
+    first = len(json.dumps(first)) - 1
+    assert b["shared_prefix_tokens"] == b["kept_prev_tokens"] == first and b["history_rewrite"] is False
     (r,) = runs.to_dict("records")
     assert r["requests"] == 2 and r["cached_tokens"] == 96 and r["context_max"] == 140
-    assert r["cache_hit"] == pytest.approx(96 / 240)
+    assert r["cache_hit"] == pytest.approx(96 / 240) and r["history_rewrites"] == 0
     assert r["model_s"] == pytest.approx(0.34 + 0.19) and r["outside_model_s"] == pytest.approx(2.19 - 0.53)
 
 
@@ -62,7 +70,7 @@ def test_non_streamed_response_and_missing_usage(tmp_path):
             "usage": {"prompt_tokens": 5, "completion_tokens": 1}}
     rec = {"t_start": 1.0, "t_end": 2.0, "status": 200, "request": {"messages": []}, "response": json.dumps(resp)}
     (run / "llm.jsonl").write_text(json.dumps(rec) + "\n")
-    requests, runs = analyze(tmp_path)
+    requests, runs = analyze(tmp_path, lambda model, revision: None)
     (a,) = requests.to_dict("records")
     assert a["ttft_s"] is None and a["tool_calls"] == 1 and a["output_tokens"] == 1
     assert runs["cached_tokens"].isna().all()  # never reported: null, not 0
@@ -76,4 +84,33 @@ def test_events_time_comes_from_the_chunk_that_completes_the_event():
 
 
 def test_common_prefix():
-    assert common_prefix("abcdef", "abcxyz") == 3 and common_prefix("", "a") == 0 and common_prefix("ab", "ab") == 2
+    a = lambda *x: np.array(x)
+    assert common_prefix(a(1, 2, 3), a(1, 2, 9)) == 2 and common_prefix(a(), a(1)) == 0
+    assert common_prefix(a(1, 2), a(1, 2, 3)) == 2
+
+
+def lines(*recs):
+    return "".join(json.dumps(r) + "\n" for r in recs)
+
+
+def test_shared_prefix_across_agents_rewrites_and_loops(tmp_path):
+    """Two agents on one engine share their start; agent B rewrites its history and repeats a call."""
+    call = sse(chunk({"tool_calls": [{"id": "c", "index": 0, "function": {"name": "bash", "arguments": "make"}}]}))
+    sys_msg = {"role": "developer", "content": [{"type": "text", "text": "You are an agent."}]}
+    ask = {"role": "user", "content": "go"}
+    mk = lambda t, msgs: {"t_start": t, "t_end": t + 1, "status": 200, "request": {"messages": msgs},
+                          "response": call, "chunks": [[0.5, len(call)]]}
+    for name, recs, serve in [("a", [mk(1, [sys_msg, ask])], "batch"),
+                              ("b", [mk(2, [sys_msg, ask]), mk(4, [sys_msg, ask, {"role": "assistant", "content": "x"}]),
+                                     mk(6, [sys_msg, {"role": "user", "content": "again"}])], "batch")]:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "llm.jsonl").write_text(lines(*recs))
+        (tmp_path / name / "manifest.json").write_text(json.dumps({"run_id": name, "serve_run": serve, "model": "m"}))
+    requests, runs = analyze(tmp_path, char_tokens)
+    b = requests[requests["run_id"] == "b"].to_dict("records")
+    assert b[0]["shared_prefix_tokens"] == b[0]["template_tokens"]  # the same start as agent A's prompt
+    assert [r["history_rewrite"] for r in b] == [None, False, True]
+    assert [r["repeated_tool_calls"] for r in b] == [0, 1, 1]
+    assert chat_messages({"messages": [sys_msg]})[0] == {"role": "system", "content": "You are an agent."}
+    rb = runs.set_index("run_id").loc["b"]
+    assert rb["history_rewrites"] == 1 and rb["repeated_tool_calls"] == 2

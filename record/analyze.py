@@ -1,22 +1,30 @@
 """Turn run folders into two tables for DuckDB: one row per model request, one row per run.
 
-    uv run python record/analyze.py results/        # writes results/requests.parquet, results/runs.parquet
+    uv run --extra analysis python record/analyze.py results/   # -> results/requests.parquet, runs.parquet
 
 Reads <run>/llm.jsonl (from llm_proxy.py) and <run>/manifest.json of every folder below the given
 directory. Column names follow perf_stack's REQUESTS schema (perf/ingest/schema.py) where they
 overlap. Understands OpenAI chat/completions and responses streams; other APIs get timings only.
 
+Prompt tokens are rebuilt like vLLM does it: the model's chat template and tokenizer (Hugging Face,
+at the manifest's model revision; needs the `analysis` extra and, the first time, internet). Without
+them the token columns stay null. template_tokens == prompt_tokens checks the rebuild.
+
 Cache columns per request:
-  cached_tokens          prompt tokens the engine took from its prefix cache (realized reuse;
-                         vLLM needs --enable-prompt-tokens-details)
-  reuse_possible_tokens  estimate of the prompt tokens shared with an earlier request of the same
-                         run (possible reuse): longest common prefix of the serialized request
-                         (tools, instructions, messages) in characters, scaled to prompt_tokens
+  cached_tokens         prompt tokens the engine took from its prefix cache (realized reuse;
+                        vLLM needs --enable-prompt-tokens-details)
+  shared_prefix_tokens  longest token prefix shared with any earlier prompt sent to the same engine
+                        (same serve_run, so across agents too). cached > shared: the engine also
+                        reused generated tokens; cached < shared: the cache had evicted it
+  kept_prev_tokens      tokens kept from the previous prompt of the same run; history_rewrite is
+                        true when the agent or the chat template changed earlier context (e.g.
+                        Qwen3 drops old reasoning at a new user message), so the cache misses after it
 """
 import argparse
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -55,57 +63,92 @@ def has_token(ev):
 
 
 def summary(evs):
-    """usage dict, finish reason and number of tool calls over all events of one response."""
-    usage, finish, calls = {}, None, 0
+    """usage dict, finish reason and the tool calls ("name args") over all events of one response."""
+    usage, finish, calls = {}, None, {}  # calls: key -> [name, arguments]
     for _, ev in evs:
         usage = ev.get("usage") or (ev.get("response") or {}).get("usage") or usage
         for c in ev.get("choices") or []:
             finish = c.get("finish_reason") or finish
-            calls += len((c.get("message") or {}).get("tool_calls") or [])
-            calls += sum(1 for t in (c.get("delta") or {}).get("tool_calls") or [] if t.get("id"))
-        if ev.get("type") == "response.output_item.added" and (ev.get("item") or {}).get("type") == "function_call":
-            calls += 1
+            for j, t in enumerate((c.get("message") or {}).get("tool_calls") or []):
+                f = t.get("function") or {}
+                calls[("m", j)] = [f.get("name"), f.get("arguments")]
+            for t in (c.get("delta") or {}).get("tool_calls") or []:  # streamed in pieces, by index
+                call = calls.setdefault(("d", t.get("index", 0)), ["", ""])
+                call[0] += (t.get("function") or {}).get("name") or ""
+                call[1] += (t.get("function") or {}).get("arguments") or ""
+        item = ev.get("item") or {}
+        if ev.get("type") == "response.output_item.done" and item.get("type") == "function_call":
+            calls[("r", item.get("id"))] = [item.get("name"), item.get("arguments")]
         if ev.get("type") in ("response.completed", "response.incomplete", "response.failed"):
             finish = ev["response"].get("status")
-    return usage, finish, calls
+    return usage, finish, [f"{n} {a if isinstance(a, str) else json.dumps(a)}" for n, a in calls.values()]
 
 
-def prompt_text(req):
-    """The request as the engine sees it, in order: tools, instructions, conversation."""
-    if not isinstance(req, dict):
-        return ""
-    return json.dumps([req.get("tools"), req.get("instructions"), req.get("messages", req.get("input"))])
+def chat_messages(req):
+    """The request's messages as vLLM hands them to the chat template."""
+    out = []
+    for m in req.get("messages") or []:
+        m = dict(m)
+        if m.get("role") == "developer":  # OpenAI's newer name for system; Qwen's template knows only system
+            m["role"] = "system"
+        if isinstance(m.get("content"), list):
+            m["content"] = "".join(p.get("text", "") for p in m["content"] if p.get("type") == "text")
+        calls = []
+        for t in m.get("tool_calls") or []:
+            f = dict(t.get("function") or {})
+            if isinstance(f.get("arguments"), str):
+                try:
+                    f["arguments"] = json.loads(f["arguments"])
+                except ValueError:
+                    pass
+            calls.append(t | {"function": f})
+        if calls:
+            m["tool_calls"] = calls
+        out.append(m)
+    return out
+
+
+def hf_tokenizer(model, revision):
+    """prompt -> token ids with the model's chat template, or None if transformers or the files are missing."""
+    try:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(model, revision=revision or None)
+    except Exception as e:  # no transformers, no internet, unknown model
+        print(f"no tokenizer for {model}: {e!r}; token columns stay empty")
+        return None
+
+    def encode(req):
+        if not isinstance(req, dict) or "messages" not in req:
+            return None  # shortcut: chat/completions only; responses API and /completions get no token columns
+        ids = tok.apply_chat_template(chat_messages(req), tools=req.get("tools"), add_generation_prompt=True,
+                                      tokenize=True)
+        return np.asarray(ids if isinstance(ids, list) else ids["input_ids"])
+    return encode
 
 
 def common_prefix(a, b):
-    """Length of the common prefix of two strings (binary search on C-speed slice compares)."""
-    lo, hi = 0, min(len(a), len(b))
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if a[:mid] == b[:mid]:
-            lo = mid
-        else:
-            hi = mid - 1
-    return lo
+    """Length of the common prefix of two token arrays."""
+    n = min(len(a), len(b))
+    diff = np.flatnonzero(a[:n] != b[:n])
+    return int(diff[0]) if diff.size else n
 
 
-def request_rows(run_id, records):
-    rows, seen = [], []
+def request_rows(run_id, engine_run, records, encode):
+    rows, seen_calls, prev = [], set(), None
     for i, rec in enumerate(sorted(records, key=lambda r: r["t_start"])):
         evs = events(rec)
         usage, finish, calls = summary(evs)
         details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
-        prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
         output = usage.get("completion_tokens", usage.get("output_tokens"))
         times = [t for t, ev in evs if t is not None and has_token(ev)]
         t0, req = rec["t_start"], rec.get("request")
-        text = prompt_text(req)
-        shared = max((common_prefix(text, s) for s in seen), default=0)
-        seen.append(text)
+        ids = encode(req) if encode else None
+        kept = common_prefix(ids, prev) if ids is not None and prev is not None else None
         rows.append({
-            "run_id": run_id, "request_id": f"{run_id}/{i}", "seq": i, "path": rec.get("path"),
-            "http_status": rec.get("status"), "success": rec.get("status") == 200 and "error" not in rec,
-            "error": rec.get("error"), "stream": isinstance(req, dict) and req.get("stream") is True,
+            "run_id": run_id, "engine_run": engine_run, "request_id": f"{run_id}/{i}", "seq": i,
+            "path": rec.get("path"), "http_status": rec.get("status"),
+            "success": rec.get("status") == 200 and "error" not in rec, "error": rec.get("error"),
+            "stream": isinstance(req, dict) and req.get("stream") is True,
             "t_send_unix": t0, "t_end_unix": rec.get("t_end"),
             "t_first_token_unix": t0 + times[0] if times else None,
             "t_last_token_unix": t0 + times[-1] if times else None,
@@ -113,13 +156,31 @@ def request_rows(run_id, records):
             "e2e_s": rec["t_end"] - t0 if rec.get("t_end") else None,
             "tpot_mean_s": (times[-1] - times[0]) / (output - 1) if times and output and output > 1 else None,
             "itl_s": [b - a for a, b in zip(times, times[1:])],
-            "prompt_tokens": prompt, "output_tokens": output, "cached_tokens": details.get("cached_tokens"),
-            "reuse_possible_tokens": round(prompt * shared / len(text)) if prompt and text else None,
-            "finish_reason": finish, "tool_calls": calls,
+            "prompt_tokens": usage.get("prompt_tokens", usage.get("input_tokens")), "output_tokens": output,
+            "cached_tokens": details.get("cached_tokens"),
+            "template_tokens": len(ids) if ids is not None else None,
+            "kept_prev_tokens": kept, "history_rewrite": kept < len(prev) if kept is not None else None,
+            "finish_reason": finish, "tool_calls": len(calls), "tool_call_list": calls,
+            "repeated_tool_calls": sum(c in seen_calls for c in calls),
             "messages": len(req.get("messages") or req.get("input") or []) if isinstance(req, dict) else None,
             "injected": ",".join(rec.get("injected", [])) or None,
+            "_ids": ids,
         })
+        seen_calls.update(calls)
+        prev = ids if ids is not None else prev
     return rows
+
+
+def add_shared_prefix(req):
+    """shared_prefix_tokens: longest prefix shared with any earlier prompt to the same engine."""
+    shared = pd.Series(None, index=req.index, dtype=object)
+    for _, group in req.sort_values("t_send_unix").groupby("engine_run", sort=False):
+        earlier = []
+        for idx, ids in group["_ids"].items():
+            if ids is not None:
+                shared[idx] = max((common_prefix(ids, e) for e in earlier), default=0)
+                earlier.append(ids)
+    return req.assign(shared_prefix_tokens=shared).drop(columns="_ids")
 
 
 def busy_seconds(intervals):
@@ -140,7 +201,7 @@ def run_row(manifest, req):
         return row
     q = lambda col, p: req[col].quantile(p) if req[col].notna().any() else None
     itl = pd.Series([x for xs in req["itl_s"] for x in xs], dtype=float)
-    total = lambda col: req[col].sum(min_count=1)  # null, not 0, when the engine never reported it
+    total = lambda col: pd.to_numeric(req[col]).sum(min_count=1)  # null, not 0, when never reported
     prompt, cached = total("prompt_tokens"), total("cached_tokens")
     wall = req["t_end_unix"].max() - req["t_send_unix"].min()
     model = busy_seconds(zip(req["t_send_unix"], req["t_end_unix"]))
@@ -148,8 +209,12 @@ def run_row(manifest, req):
         "requests": len(req), "failed_requests": int((~req["success"]).sum()),
         "prompt_tokens": prompt, "output_tokens": total("output_tokens"), "cached_tokens": cached,
         "cache_hit": cached / prompt if prompt else None,
-        "reuse_possible": total("reuse_possible_tokens") / prompt if prompt else None,
+        "shared_prefix": total("shared_prefix_tokens") / prompt if prompt else None,
+        "history_rewrites": total("history_rewrite"),
+        "token_check_failed": int((req["template_tokens"].notna() & req["prompt_tokens"].notna()
+                                   & (req["template_tokens"] != req["prompt_tokens"])).sum()),
         "context_max": req["prompt_tokens"].max(), "tool_calls": int(req["tool_calls"].sum()),
+        "repeated_tool_calls": int(req["repeated_tool_calls"].sum()),
         "finish_length": int((req["finish_reason"] == "length").sum()),
         "wall_s": wall, "model_s": model, "outside_model_s": wall - model,
         "ttft_p50_s": q("ttft_s", 0.5), "ttft_p95_s": q("ttft_s", 0.95),
@@ -159,18 +224,28 @@ def run_row(manifest, req):
     return row
 
 
-def analyze(root):
-    req_frames, runs = [], []
+def analyze(root, tokenizer=hf_tokenizer):
+    """tokenizer(model, revision) -> encode(request) -> token ids, or None (see hf_tokenizer)."""
+    req_frames, manifests, encoders = [], [], {}
     for run in sorted(p for p in Path(root).iterdir() if p.is_dir()):
         mpath, lpath = run / "manifest.json", run / "llm.jsonl"
         if not mpath.exists() and not lpath.exists():
             continue
         manifest = json.loads(mpath.read_text()) if mpath.exists() else {"run_id": run.name}
         records = [json.loads(line) for line in lpath.read_text().splitlines()] if lpath.exists() else []
-        req = pd.DataFrame(request_rows(manifest.get("run_id", run.name), records))
-        req_frames.append(req)
-        runs.append(run_row(manifest, req))
-    return (pd.concat(req_frames, ignore_index=True) if req_frames else pd.DataFrame()), pd.DataFrame(runs)
+        key = (manifest.get("model"), manifest.get("model_revision"))
+        if records and key[0] and key not in encoders:
+            encoders[key] = tokenizer(*key)
+        run_id = manifest.get("run_id", run.name)
+        req_frames.append(pd.DataFrame(request_rows(run_id, manifest.get("serve_run") or run_id, records,
+                                                    encoders.get(key))))
+        manifests.append(manifest)
+    requests = pd.concat(req_frames, ignore_index=True) if any(len(f) for f in req_frames) else pd.DataFrame()
+    if not requests.empty:
+        requests = add_shared_prefix(requests)
+    runs = [run_row(m, requests[requests["run_id"] == m.get("run_id")] if not requests.empty else requests)
+            for m in manifests]
+    return requests, pd.DataFrame(runs)
 
 
 def main():
@@ -183,9 +258,10 @@ def main():
     requests.to_parquet(out / "requests.parquet", index=False)
     runs.to_parquet(out / "runs.parquet", index=False)
     print(f"{len(runs)} runs, {len(requests)} requests -> {out}/runs.parquet, {out}/requests.parquet")
-    cols = [c for c in ("run_id", "mode", "status", "passed", "requests", "prompt_tokens", "output_tokens",
-                        "cached_tokens", "reuse_possible", "context_max", "model_s", "outside_model_s") if c in runs]
-    with pd.option_context("display.width", 200, "display.max_columns", None):
+    cols = [c for c in ("run_id", "mode", "status", "passed", "requests", "prompt_tokens", "cache_hit",
+                        "shared_prefix", "history_rewrites", "repeated_tool_calls", "token_check_failed",
+                        "context_max", "model_s", "outside_model_s") if c in runs]
+    with pd.option_context("display.width", 250, "display.max_columns", None):
         print(runs[cols].to_string(index=False))
 
 

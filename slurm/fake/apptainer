@@ -5,7 +5,7 @@ import os, sys
 FAKE = os.path.dirname(os.path.abspath(__file__))
 PY = os.environ["FAKE_PY"]
 args = sys.argv[2:]  # after "exec"
-binds, env, cwd = {}, {}, None
+binds, env, cwd, home = {}, {}, None, None
 while args and args[0].startswith("--"):
     a = args.pop(0)
     if a in ("--bind", "--workdir", "--home", "--pwd"):
@@ -13,6 +13,7 @@ while args and args[0].startswith("--"):
         if a == "--bind":
             src, dst = v.split(":")[:2]; binds[dst] = src
         if a == "--pwd": cwd = v
+        if a == "--home": home = v.split(":")[0]
 args.pop(0)  # image
 def m(s):
     for dst in sorted(binds, key=len, reverse=True):
@@ -20,7 +21,7 @@ def m(s):
     return s
 for k, v in os.environ.items():
     if k.startswith("APPTAINERENV_"): env[k[13:]] = m(v)
-env |= {"PATH": os.environ["PATH"], "FAKE_PY": PY, "FAKE_TOOL_S": os.environ.get("FAKE_TOOL_S", "0.3")}
+env |= {"HOME": home or os.environ["HOME"], "PATH": os.environ["PATH"], "FAKE_PY": PY, "FAKE_TOOL_S": os.environ.get("FAKE_TOOL_S", "0.3")}
 cmd = [m(a) for a in args]
 if cmd[:2] == ["vllm", "serve"]:
     cmd = [PY, f"{FAKE}/engine.py"] + cmd[2:]

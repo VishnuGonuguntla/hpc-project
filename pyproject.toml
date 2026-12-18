@@ -16,7 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 # Installed only on GPU nodes. The node agent falls back to synthetic without it.
 gpu = ["nvidia-ml-py>=12.560"]
-analysis = ["matplotlib>=3.9", "duckdb>=1.0"]
+analysis = ["matplotlib>=3.9", "duckdb>=1.0", "transformers>=4.51", "jinja2>=3.1"]  # transformers: record/analyze.py tokens
 
 [project.scripts]
 perf = "perf.cli:main"

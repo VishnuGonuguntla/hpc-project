@@ -1,6 +1,6 @@
 # void-agents (branch `node`)
 
-A coding agent (Pi today) and an inference engine (vLLM today) run in one Slurm job on an HPC GPU node. Our proxy
+A coding agent (Pi, OpenCode or Codex: `AGENT` in `slurm/config.env`) and an inference engine (vLLM today) run in one Slurm job on an HPC GPU node. Our proxy
 records every model request.
 
 ```

@@ -32,18 +32,20 @@ install_engine() {
   esac
 }
 
-install_agent() {  # image for the node, plus the agent's own files in $agent_dir
-  case $AGENT in
-    pi)
-      pull "$agent_sif" "$mirror/library/node:22"  # node, gcc, make, python3
-      if [ -f "$agent_ready" ]; then echo "already there: $agent_dir"; return; fi
-      # bundled JS; its one native module ships prebuilds for linux-x64 and linux-arm64, so an
-      # install made on this frontend runs on either node type
-      rm -rf "$agent_dir" "$agent_dir.tmp"
-      apptainer exec "$mirror/library/node:22" npm install --prefix "$agent_dir.tmp" --no-fund --no-audit \
-        "@earendil-works/pi-coding-agent@$AGENT_VERSION"
-      mv "$agent_dir.tmp" "$agent_dir" ;;
-  esac
+install_agent() {  # image for the node (all agents), plus the agent's npm package in $agent_dir
+  pull "$agent_sif" "$mirror/library/node:22"  # node, gcc, make, python3
+  if [ -f "$agent_ready" ]; then echo "already there: $agent_dir"; return; fi
+  local cpu=x64
+  [ "$arch" = arm64 ] && cpu=arm64
+  rm -rf "$agent_dir" "$agent_dir.tmp"
+  # opencode and codex are native binaries in per-platform optional dependencies: --os/--cpu pick
+  # the GPU node's, not this frontend's. Pi is JS with prebuilds for both CPU types.
+  apptainer exec "$mirror/library/node:22" npm install --prefix "$agent_dir.tmp" --no-fund --no-audit \
+    --os=linux --cpu="$cpu" "$agent_pkg@$AGENT_VERSION"
+  if [ "$AGENT" != pi ] && ! find "$agent_dir.tmp/node_modules" -maxdepth 2 -name "*linux-$cpu*" | grep -q .; then
+    echo "FATAL: no linux-$cpu binary of $agent_pkg in $agent_dir.tmp"; exit 1
+  fi
+  mv "$agent_dir.tmp" "$agent_dir"
 }
 
 step "engine $ENGINE $ENGINE_TAG ($arch)"

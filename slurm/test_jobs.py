@@ -138,3 +138,23 @@ def test_chat_in_a_serve_job(tmp_path):
         no_leftovers(tmp_path)
     finally:
         serve.kill()
+
+
+def test_ctrl_c_in_chat_ends_only_the_agent(tmp_path):
+    root, env = fake_job_env(tmp_path, "46", tool_s=5)
+    serve = subprocess.Popen(["bash", str(REPO / "slurm/run.sbatch"), "serve"], env=env, stdout=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: (root / "endpoints/46.env").exists(), timeout=60)
+        # own process group, like a terminal: Ctrl-C reaches the script and the agent
+        chat = subprocess.Popen(["bash", str(REPO / "slurm/agent.sh"), "--chat", "hello-edit"], env=env,
+                                stdout=subprocess.DEVNULL, start_new_session=True)
+        wait_until(lambda: any(p.read_text() for p in root.glob("results/*hello-edit*/llm.jsonl")), timeout=60)
+        os.killpg(chat.pid, signal.SIGINT)
+        chat.wait(timeout=60)
+        (m,) = [m for m in manifests(root).values() if m["mode"] == "chat"]
+        assert (m["status"], m["passed"]) == ("ok", False)  # run ended normally, the check still ran
+        serve.terminate()
+        serve.wait(timeout=60)
+        no_leftovers(tmp_path)
+    finally:
+        serve.kill()

@@ -38,6 +38,7 @@ esac
 begin "$mode" "$task"
 start_engine
 wait_for "$ENGINE" "$engine_pid" engine_up
+[ "$mode" = smoke ] || start_perf
 
 case $mode in
   agent) solve "$task" ;;

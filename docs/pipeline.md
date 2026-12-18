@@ -154,10 +154,12 @@ $WORK/void/results/<date>_<time>_<jobid>_[<agent>_]<engine>_<model>_<task>_<rand
   manifest.json      flat: run_id, job, node, arch, gpu, mode, task, status, passed, agent_exit,
                      failed_checks, requests, agent(+version), engine(+tag, args), model(+revision),
                      max_len, kv_cache_tokens, kv_max_concurrency (from engine.log), internet,
-                     serve_run, commit, started, ended
+                     serve_run, perf (off|ok|failed), perf_run, perf_failed_checks, commit, started, ended
   llm.jsonl          one line per model request: timings, request, raw response, chunk arrival times
   agent.jsonl        the agent's events and tool calls
   engine.log, proxy.log, agent.stderr.log, check.txt, checks.txt (smoke), sandbox/, session/
+  perf/<date>/<run>/ perf_stack's run (engine runs only: agent, batch, serve), see below
+  perf.log, perf-requests.jsonl
 ```
 
 | Status | Meaning |
@@ -209,6 +211,36 @@ uv run --extra analysis python record/analyze.py results/   # -> results/request
 - The proxy sets `stream_options.include_usage` on streamed requests that lack it, so every
   response carries token counts; such records list it in `injected`. Pi sets it itself.
 
+### perf_stack collectors (`PERF=1`, the default)
+
+In every `agent`, `batch` and `serve` job, `perf observe` (perf_stack, `docs/perfstack.md`) runs
+next to the engine, in the tools image with `--nv`:
+
+1. after the engine is up: checks vLLM's metric names, waits until the engine is idle, then scrapes
+   `/metrics` every 250 ms and samples the GPU every 100 ms (`PERF_GPU=nvml`; `dcgm` if available)
+2. at the end, after all agents of the job are done: `record/perf_requests.py` turns every
+   `llm.jsonl` of this job into `perf-requests.jsonl`; perf waits until the engine is idle again,
+   then writes its tables to `perf/<date>/<run>/` and checks itself
+3. manifest: `perf` = `ok` (tables written), `failed` (see `perf.log`; the run itself goes on) or
+   `off` (`PERF=0`); `perf_failed_checks` = perf's failed self-checks (`[FAIL]` in `perf.log`)
+
+| File in `perf/<date>/<run>/` | What |
+|---|---|
+| `server_samples.parquet` | every vLLM metric of every scrape (KV cache use, running/waiting requests, prefix cache hits/queries, token counters, histograms) |
+| `gpu_samples.parquet`, `devices.parquet` | per GPU and sample: power, energy counter, clocks, temperature, throttling, memory (NVML); SM/tensor/DRAM activity with DCGM |
+| `hist_windows.parquet` | server-side TTFT, ITL, E2E, queue, prefill and decode time over the agents' window (histogram diffs) |
+| `requests.parquet` | our requests as perf sees them (from `perf-requests.jsonl`) |
+| `grid.parquet`, `summary.json` | 1 s timeline of all of it; derived numbers (energy, goodput, ...) |
+
+Self-check worth watching: "histogram count delta == client successful request count". It
+passes only if vLLM served exactly the requests our proxies logged, nothing else.
+
+```sql
+-- DuckDB: KV cache use over time in all runs
+select filename, t_unix, value from read_parquet('results/*/perf/*/*/server_samples.parquet', filename=true)
+where metric = 'vllm:kv_cache_usage_perc' order by all;
+```
+
 ## 6. Isolation and keys
 
 - **Containers:** each one runs with `--cleanenv --containall`, so it sees no host files except
@@ -231,6 +263,7 @@ uv run --extra analysis python record/analyze.py results/   # -> results/request
 | `slurm/run.sbatch` | the job: `smoke` / `agent <task>` / `serve` |
 | `slurm/agent.sh` | an agent in a running serve job (a task, or `--chat`) |
 | `record/analyze.py` | `requests.parquet`, `runs.parquet` from the results folders |
+| `record/perf_requests.py` | a job's `llm.jsonl` files -> perf_stack's request log |
 | `slurm/fake/` | fake apptainer, engine and agent for `slurm/test_jobs.py` |
 | `slurm/agent.md` | the system prompt we add for the agent |
 | `record/llm_proxy.py` | the logging proxy |

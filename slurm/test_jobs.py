@@ -35,7 +35,7 @@ def alive(pid):
 def test_deadline_writes_manifest_and_stops_everything(tmp_path):
     root, bin_dir, scratch = tmp_path / "void", tmp_path / "bin", tmp_path / "scratch"
     for f in [f"images/{ARCH}/vllm-v0.26.0.sif", f"images/{ARCH}/node22.sif", f"images/{ARCH}/python3.12.sif",
-              "models/Qwen3-4B/REVISION", f"pydeps/{ARCH}/httpx2",
+              "models/Qwen3-4B/REVISION", f"pydeps/{ARCH}/httpx2", f"pydeps/{ARCH}/pyarrow",
               "agents/pi-1.4.0/node_modules/@earendil-works/pi-coding-agent/package.json"]:
         (root / f).parent.mkdir(parents=True, exist_ok=True)
         (root / f).write_text('"version": "1.4.0"\n' if f.endswith(".json") else "abc\n")
@@ -74,14 +74,14 @@ def fake_job_env(tmp_path, job_id, tool_s=0.3):
     """$WORK with setup files, and PATH with the fake apptainer (fake engine and Pi, real proxy and checks)."""
     root = tmp_path / "void"
     for f in [f"images/{ARCH}/vllm-v0.26.0.sif", f"images/{ARCH}/node22.sif", f"images/{ARCH}/python3.12.sif",
-              "models/Qwen3-4B/REVISION", f"pydeps/{ARCH}/httpx2",
+              "models/Qwen3-4B/REVISION", f"pydeps/{ARCH}/httpx2", f"pydeps/{ARCH}/pyarrow",
               "agents/pi-1.4.0/node_modules/@earendil-works/pi-coding-agent/package.json"]:
         (root / f).parent.mkdir(parents=True, exist_ok=True)
         (root / f).write_text("abc\n")
     (tmp_path / "scratch").mkdir()
     return root, os.environ | {"PATH": f"{REPO / 'slurm/fake'}:{os.environ['PATH']}", "WORK": str(tmp_path),
                                "TMPDIR": str(tmp_path / "scratch"), "FAKE_PY": sys.executable,
-                               "FAKE_TOOL_S": str(tool_s), "SLURM_SUBMIT_DIR": str(REPO), "SLURM_JOB_ID": job_id}
+                               "FAKE_TOOL_S": str(tool_s), "PERF_GPU": "synthetic", "SLURM_SUBMIT_DIR": str(REPO), "SLURM_JOB_ID": job_id}
 
 
 def manifests(root):
@@ -106,6 +106,10 @@ def test_batch_runs_each_task_and_repeat_on_one_engine(tmp_path):
     assert batch["status"] == "ok" and batch["batch"] == "-c 2 -r 2 hello-edit" and batch["kv_cache_tokens"] == 203504
     assert len(agents) == 2 and all(m["serve_run"] == batch["run_id"] for m in agents)
     assert all((m["status"], m["passed"], m["requests"]) == ("ok", True, 2) for m in agents)
+    # perf_stack ran next to the engine and saw exactly the agents' 4 model requests
+    perf_log = next(root.glob("results/*batch*/perf.log")).read_text()
+    assert batch["perf"] == "ok" and batch["perf_run"].startswith("perf/")
+    assert "[PASS] histogram count delta == client successful request count -- histogram dn=4, client=4" in perf_log
     no_leftovers(tmp_path)
 
 

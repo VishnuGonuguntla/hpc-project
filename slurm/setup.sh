@@ -55,13 +55,16 @@ install_agent
 step "tools image python $PY ($arch): proxy, task checks"
 pull "$tools_sif" "$mirror/library/python:$PY-slim"
 
-step "proxy dependencies ($wheel_platform, python $PY)"
-if [ -d "$pydeps" ]; then echo "already there"; else
-  rm -rf "$pydeps.tmp"
-  # versions from uv.lock; a *.tmp folder first, so an interrupted install is redone, not skipped
+step "python packages for proxy, perf_stack, perf_requests ($wheel_platform, python $PY)"
+if [ -d "$pydeps/pyarrow" ]; then echo "already there"; else
+  rm -rf "$pydeps" "$pydeps.tmp"
+  # versions from uv.lock; a *.tmp folder first, so an interrupted install is redone, not skipped.
+  # manylinux_2_28 too: newer pyarrow/numpy wheels exist only for it (python:3.12-slim has glibc 2.36)
   apptainer exec "$mirror/library/python:$PY-slim" pip install --quiet --target "$pydeps.tmp" \
-    --platform "$wheel_platform" --python-version "$PY" --only-binary=:all: \
-    httpx2==2.16.0 starlette==1.10.0 uvicorn==0.54.0
+    --platform "$wheel_platform" --platform "${wheel_platform/manylinux2014/manylinux_2_28}" \
+    --python-version "$PY" --only-binary=:all: \
+    httpx2==2.16.0 starlette==1.10.0 uvicorn==0.54.0 \
+    httpx==0.29.0 pyarrow==26.0.1 pandas==3.1.2 numpy==2.5.5 nvidia-ml-py==13.620.70
   mv "$pydeps.tmp" "$pydeps"
 fi
 

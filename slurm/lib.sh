@@ -30,7 +30,9 @@ agent_ready=$agent_dir/node_modules/$agent_pkg/package.json
 
 require() {  # require [file...]: stop at once if setup.sh has not run
   local f
-  for f in "$engine_sif" "$agent_sif" "$agent_ready" "$tools_sif" "$model_dir/REVISION" "$pydeps/httpx2" "$@"; do
+  local perf_deps=
+  [ "$PERF" = 1 ] && perf_deps=$pydeps/pyarrow
+  for f in "$engine_sif" "$agent_sif" "$agent_ready" "$tools_sif" "$model_dir/REVISION" "$pydeps/httpx2" $perf_deps "$@"; do
     [ -e "$f" ] || { echo "FATAL: missing $f (run slurm/setup.sh $arch first)"; exit 1; }
   done
   command -v apptainer >/dev/null || module load apptainer
@@ -75,10 +77,25 @@ begin() {  # begin <mode> <task>: results folder $out, scratch, keys; on exit or
 
 stopped() { status=stopped; echo "stopped (Ctrl-C or scancel) at $(date +%T)"; exit; }
 
-finish() {  # manifest first, then stop: TERM, up to 30 s, KILL (a starting vLLM ignores TERM)
+finish() {  # manifest first, then stop: agents, perf_stack, then TERM, up to 30 s, KILL
   trap - EXIT
   trap '' USR1 INT TERM  # a late signal must not kill the cleanup
   case $mode in serve|batch) rm -f "$endpoints/$SLURM_JOB_ID.env" ;; esac
+  write_manifest
+  # agent.sh runs of a batch stop themselves and write their own manifest: pass on the deadline
+  local sig=TERM
+  [ "$status" = timeout ] && sig=USR1
+  for p in "${agents[@]}"; do kill -"$sig" "$p" 2>/dev/null; done
+  for _ in $(seq 45); do kill -0 "${agents[@]}" 2>/dev/null || break; sleep 1; done
+  stop_perf && write_manifest
+  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done  # a starting vLLM ignores TERM
+  for _ in $(seq 30); do kill -0 "${pids[@]}" 2>/dev/null || break; sleep 1; done
+  for p in "${pids[@]}" "${agents[@]}"; do kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
+  rm -rf "$scratch"
+  cat "$out/manifest.json"
+}
+
+write_manifest() {
   local elog=$out/engine.log  # agent.sh runs: the serve run's log
   [ -n "${serve_run:-}" ] && elog=$results/$serve_run/engine.log
   # vLLM: "GPU KV cache size: 203,504 tokens", "Maximum concurrency for 32,768 tokens per request: 6.21x"
@@ -93,18 +110,10 @@ finish() {  # manifest first, then stop: TERM, up to 30 s, KILL (a starting vLLM
  "agent": "$AGENT", "agent_version": "$AGENT_VERSION", "engine": "$ENGINE", "engine_tag": "$ENGINE_TAG",
  "engine_args": "$ENGINE_ARGS", "model": "$MODEL", "model_revision": "$(cat "$model_dir/REVISION")",
  "batch": "${batch:-}", "max_len": $MAX_LEN, "kv_cache_tokens": ${kv_tokens:-null}, "kv_max_concurrency": ${kv_conc:-null},
- "internet": "$internet", "serve_run": "${serve_run:-}", "commit": "$commit",
+ "internet": "$internet", "serve_run": "${serve_run:-}", "perf": "${perf:-off}", "perf_run": "${perf_run:-}",
+ "perf_failed_checks": ${perf_fails:-null}, "commit": "$commit",
  "started": $started, "ended": $(date +%s), "job_end_time": "${SLURM_JOB_END_TIME:-}"}
 EOF
-  # agent.sh runs of a batch stop themselves and write their own manifest: pass on the deadline
-  local sig=TERM
-  [ "$status" = timeout ] && sig=USR1
-  for p in "${agents[@]}"; do kill -"$sig" "$p" 2>/dev/null; done
-  for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
-  for _ in $(seq 45); do kill -0 "${pids[@]}" "${agents[@]}" 2>/dev/null || break; sleep 1; done
-  for p in "${pids[@]}" "${agents[@]}"; do kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
-  rm -rf "$scratch"
-  cat "$out/manifest.json"
 }
 
 start_engine() {  # GPU; OpenAI API on 127.0.0.1:$engine_port, only with $upstream_key; log engine.log
@@ -132,6 +141,45 @@ start_proxy() {  # every request -> $out/llm.jsonl; holds $upstream_key, demands
     --log /out/llm.jsonl > "$out/proxy.log" 2>&1 &
   proxy_pid=$!
   pids+=($!)
+}
+
+start_perf() {  # perf_stack `perf observe`: vLLM /metrics and GPU samples into $out/perf/ until stop_perf
+  [ "$PERF" = 1 ] || return 0
+  echo "===== perf_stack collectors"
+  # perf's stdin: a pipe from this loop alone; EOF (stop_perf) tells perf that the agents are done.
+  # Not a FIFO held open by this shell: every later child (proxy, agent) would inherit it.
+  { until [ -e "$scratch/perf.stop" ] || [ ! -d "$scratch" ]; do sleep 1; done; } |
+  APPTAINERENV_PYTHONPATH=/repo:/pydeps box perf --nv --bind "$repo:/repo:ro" --bind "$pydeps:/pydeps:ro" \
+    --bind "$out:/out" --pwd /repo "$tools_sif" python3 -m perf.cli observe --label "$task" \
+    --requests /out/perf-requests.jsonl --runs-root /out/perf --base-url "http://127.0.0.1:$engine_port" \
+    --set "server.model=\"$MODEL_NAME\"" --set "collect.gpu_backend=\"$PERF_GPU\"" \
+    > "$out/perf.log" 2>&1 &
+  perf_pid=$!
+  pids+=($!)
+  for _ in $(seq 60); do
+    grep -q '^PERF_READY ' "$out/perf.log" && { perf=collecting; return; }
+    kill -0 "$perf_pid" 2>/dev/null || break
+    sleep 1 & wait $!
+  done
+  perf=failed
+  touch "$scratch/perf.stop"
+  echo "perf_stack collectors did not start (the run goes on): $(tail -1 "$out/perf.log")"
+}
+
+stop_perf() {  # every model request of this job -> perf; perf drains the engine and writes its run
+  [ "${perf:-}" = collecting ] || return 1
+  local f files=()
+  for f in "$results"/*_"$SLURM_JOB_ID"_*/llm.jsonl; do [ -e "$f" ] && files+=("/results/${f#"$results"/}"); done
+  APPTAINERENV_PYTHONPATH=/repo:/pydeps box perfreq --bind "$repo:/repo:ro" --bind "$pydeps:/pydeps:ro" \
+    --bind "$results:/results:ro" --pwd /repo "$tools_sif" python3 -m record.perf_requests "${files[@]}" \
+    > "$out/perf-requests.jsonl"
+  touch "$scratch/perf.stop"
+  echo "===== perf_stack: drain the engine, write the run (up to 120 s)"
+  for _ in $(seq 120); do kill -0 "$perf_pid" 2>/dev/null || break; sleep 1; done
+  perf=failed perf_run=$(sed -n 's#^PERF_RUN .*/perf/#perf/#p' "$out/perf.log")
+  [ -n "$perf_run" ] && perf=ok
+  perf_fails=$(grep -c '^\[FAIL\]' "$out/perf.log")  # perf's own self-checks (invariants)
+  echo "perf_stack: $perf, $perf_fails failed checks, $perf_run"
 }
 
 wait_for() {  # wait_for <name> <pid> <command...>: up to 15 min until the command succeeds

@@ -130,17 +130,50 @@ mirror). Quick check that the container can see the GPU:
 apptainer exec --nv ~/sif/vllm-gpu.sif nvidia-smi
 ```
 
-## 5. Run a real benchmark
+## 5. Download the models
+
+The models for laptop runs are listed in [models.txt](models.txt), one per line: a short name,
+the Hugging Face id, the revision and the context length. Download them all with:
 
 ```bash
-bash laptop/bench.sh cpu smoke      # or: gpu
+python3 laptop/pull_models.py
 ```
+
+| Command | Does |
+|---|---|
+| `python3 laptop/pull_models.py` | downloads every model in `models.txt`; already downloaded ones are skipped |
+| `python3 laptop/pull_models.py tinyllama-1.1b` | only this one |
+| `python3 laptop/pull_models.py --list` | which commit each model is pinned to, its size, whether it is on disk |
+| `python3 laptop/pull_models.py --update` | moves models marked `latest` to the newest commit |
+
+To add a model, add a line to `models.txt` and run the script again. Each model is pinned to one
+commit of its Hugging Face repo, recorded in `laptop/models.lock`: a repo can change under the
+same name (new weights, a new chat template), and then two runs of "the same model" would not be
+comparable. `latest` in `models.txt` is pinned at the first download and only moves with
+`--update`.
+
+The files go to the normal Hugging Face cache (`~/.cache/huggingface`). The script uses the `hf`
+tool inside `vllm-cpu.sif`, so nothing has to be installed. Models that need a login (Llama,
+Gemma) need `export HF_TOKEN=<your token>` first.
+
+## 6. Run a real benchmark
+
+```bash
+MODEL=tinyllama-1.1b bash laptop/bench.sh cpu cpu-smoke      # or: gpu smoke
+```
+
+Give `MODEL` a name from `models.txt`, and `bench.sh` serves exactly the pinned commit, offline,
+and limits the context to what the model can take. A Hugging Face id that is not in `models.txt`
+also works; vLLM then downloads its newest version on the first start.
+
+On a CPU, use the `cpu-smoke` workload: 16 requests with prompts that fit a 2048-token
+context. `smoke` sends prompts of about 3,000 tokens (see
+[Known problems](#known-problems)), which small models such as TinyLlama reject.
 
 `bench.sh` does four things:
 
-1. It starts `vllm serve Qwen/Qwen2.5-0.5B-Instruct` in the engine container on 127.0.0.1:8000.
-   The first start downloads the model (~1 GB) to `~/.cache/huggingface`, so it can take several
-   minutes. The engine's output goes to `logs/engine-*.log`.
+1. It starts `vllm serve <model>` in the engine container on 127.0.0.1:8000 (default
+   `Qwen/Qwen2.5-0.5B-Instruct`). The engine's output goes to `logs/engine-*.log`.
 2. It waits until `/metrics` serves `vllm:` lines.
 3. It runs `perf run` from `perfstack.sif` against the engine. For the GPU run it adds `--nv`, so
    the GPU agent reads the real GPU through NVML instead of the synthetic backend.
@@ -150,10 +183,10 @@ Settings you can change for one run:
 
 | Variable | Default | Change it when |
 |---|---|---|
-| `MODEL` | `Qwen/Qwen2.5-0.5B-Instruct` | you have room for a bigger model, e.g. `MODEL=Qwen/Qwen3-1.7B` |
+| `MODEL` | `Qwen/Qwen2.5-0.5B-Instruct` | another model: a name from `models.txt` (pinned, offline) or a Hugging Face id |
 | `MAX_LEN` | `2048` | your workload needs longer prompts and outputs |
 | `GPU_MEM` | `0.80` | the GPU runs out of memory (lower it) or the desktop uses part of the GPU |
-| `DTYPE` | `auto` | the GPU has no bfloat16 (GTX 16xx, RTX 20xx): `DTYPE=half` |
+| `DTYPE` | GPU: `auto`; CPU: `bfloat16` if the CPU has AVX512_BF16 or AMX, else `float32` | the GPU has no bfloat16 (GTX 16xx, RTX 20xx): `DTYPE=half` |
 | `KV_GB` | `4` | CPU engine: RAM for the KV cache; keep it well below your free RAM |
 | `SIF_DIR` | `~/sif` | your `.sif` files are somewhere else |
 
@@ -198,7 +231,7 @@ The `--set server.*` flags make the run's manifest say what the engine really ra
 the `vllm-cpu` profile describes the CPU container. For the CPU engine, use the same commands
 without `--nv` and with `vllm-cpu.sif`.
 
-## 6. Look at the results
+## 7. Look at the results
 
 ```bash
 apptainer exec ~/sif/perfstack.sif perf list
@@ -220,6 +253,13 @@ apptainer exec ~/sif/perfstack.sif python -c "import duckdb; print(duckdb.sql(\"
   select phase, count(*) n, quantile(ttft_s, 0.95) ttft_p95, quantile(e2e_s, 0.95) e2e_p95
   from 'runs/*/*/requests.parquet' group by 1\"\"\"))"
 ```
+
+## Known problems
+
+- **Prompts are about 6 times longer than requested.** The built-in load generator builds
+  prompts from made-up words such as `w48213`, and tokenizers split each into about 6 tokens.
+  `smoke` asks for 512 tokens and sends about 3,000. Use `cpu-smoke` on small models, or lower
+  `workload.input_len` with `--set`.
 
 ## Troubleshooting
 

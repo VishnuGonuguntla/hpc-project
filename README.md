@@ -444,7 +444,18 @@ cores and record that. Also, `--save-detailed` emits index-aligned arrays with
 than inferred, and request-level joins are possible. Use it when you need those
 or a workload shape bench cannot express.
 
-**Real agent traffic** (planned): `void-agents` on the `pipeline` branch already
+**Agent traffic: `perf observe`.** A coding agent sends the requests instead of
+our load generator. `perf observe` starts the collectors, drains the server, prints
+`PERF_READY <run folder>`, and waits until its stdin is closed. Then it drains
+again, reads the agent's request log (`--requests`, one JSON line per request, keys
+from `requests.parquet`; see [perf/observe.py](perf/observe.py)) and writes and
+checks the run as usual. The drains bracket exactly the agent's requests, so the
+keystone check still holds, and it fails if anything else used the server. A
+non-streaming agent gives no client-side TTFT or ITL; the server's own
+distributions (`server_*` in the summary: TTFT, queue, prefill, decode, ITL) are
+then the source. `agent-harness` uses it with `python harness/agent.py ... --perf`.
+
+**Other recorded agent traffic** (planned): `void-agents` on the `pipeline` branch already
 records `t_start` / `t_first_byte` / `t_end` per model request in `llm.jsonl`,
 which gives TTFT and E2E for free. Its proxy accumulates chunks without
 per-chunk timestamps, though, so **ITL and TPOT are not recoverable from it as
@@ -456,7 +467,8 @@ written** — recording a per-chunk timestamp array is a small upstream change.
 
 | Path | Contents |
 |---|---|
-| `perf/cli.py` | `doctor`, `mock`, `run`, `sweep`, `analyze`, `validate`, `list` |
+| `perf/cli.py` | `doctor`, `mock`, `run`, `sweep`, `observe`, `analyze`, `validate`, `list` |
+| `perf/observe.py` | `perf observe`: collect around another client's requests (a coding agent) |
 | `perf/runner.py` | phases, drain barriers, manifest assembly |
 | `perf/collectors/` | `registry.py` (the metric contract), `promtext.py`, `vllm_metrics.py`, `gpu_agent.py` |
 | `perf/load/` | the built-in streaming client and workload shapes |

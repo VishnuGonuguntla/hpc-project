@@ -17,6 +17,7 @@ import subprocess
 import time
 from dataclasses import asdict
 from pathlib import Path
+from typing import Awaitable, Callable
 
 import httpx
 
@@ -63,7 +64,14 @@ class Runner:
                             "phase": phase, "attrs_json": json.dumps(attrs) if attrs else None})
 
     # --- main ---------------------------------------------------------------
-    async def run(self) -> dict:
+    async def run(self, external: Callable[[], Awaitable[list[dict]]] | None = None) -> dict:
+        """One measured run.
+
+        ``external``: instead of our load generator, something else (a coding agent)
+        sends the requests. It is awaited as the measure phase, between the two drain
+        barriers, and returns that client's request rows (``schema.REQUESTS``). No
+        warmup then: the run is that client's traffic and nothing else.
+        """
         spec = self.spec
         t_run_start = time.time()
         self.event("run_start")
@@ -123,7 +131,7 @@ class Runner:
 
             try:
                 # --- warmup -------------------------------------------------
-                if spec.workload.warmup_requests:
+                if external is None and spec.workload.warmup_requests:
                     self.event("warmup_start", "warmup")
                     await loadgen.run("warmup", spec.workload.warmup_requests)
                     self.event("warmup_end", "warmup")
@@ -139,7 +147,10 @@ class Runner:
                 scraper.phase = "measure"
                 self.event("measure_start", "measure")
                 t_measure_start = time.time()
-                measured = await loadgen.run("measure", spec.workload.n_requests)
+                if external is None:
+                    await loadgen.run("measure", spec.workload.n_requests)
+                else:
+                    external_rows = await external()
                 t_measure_end = time.time()
                 self.event("measure_end", "measure")
 
@@ -172,8 +183,10 @@ class Runner:
             scrape_health = scraper.interval_summary()
 
         # --- write ---------------------------------------------------------
-        all_records = loadgen.records if hasattr(loadgen, "records") else []
-        request_rows = [r.to_row(self.run_id) for r in all_records]
+        if external is None:
+            request_rows = [r.to_row(self.run_id) for r in loadgen.records]
+        else:
+            request_rows = [{**row, "run_id": self.run_id} for row in external_rows]
         measured_rows = [r for r in request_rows if r["phase"] == "measure"]
 
         write(self.paths.requests, request_rows, schema.REQUESTS)
@@ -187,8 +200,8 @@ class Runner:
               schema.HIST_WINDOWS)
 
         with self.paths.client_records.open("w") as fh:
-            for r in all_records:
-                fh.write(json.dumps(r.to_row(self.run_id)) + "\n")
+            for row in request_rows:
+                fh.write(json.dumps(row) + "\n")
 
         self.manifest = {
             "run_id": self.run_id,

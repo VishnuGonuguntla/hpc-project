@@ -58,7 +58,9 @@ def latency(requests: pd.DataFrame, d: Derived) -> None:
             d.set(f"{name}_p{int(q*100)}_s", float(s.quantile(q)))
         d.set(f"{name}_max_s", float(s.max()))
 
-    itl = np.concatenate([np.asarray(x) for x in ok.itl_s if len(x)]) if len(ok) else np.array([])
+    # a non-streaming client (perf observe on an agent) has no inter-token gaps at all
+    gaps = [np.asarray(x) for x in ok.itl_s if x is not None and len(x)]
+    itl = np.concatenate(gaps) if gaps else np.array([])
     if itl.size:
         d.set("itl_p50_s", float(np.quantile(itl, 0.5)))
         d.set("itl_p99_s", float(np.quantile(itl, 0.99)))
@@ -329,6 +331,28 @@ def compare_guard(left: dict, right: dict) -> list[str]:
     return problems
 
 
+def server_histograms(hist_windows: pd.DataFrame, d: Derived) -> None:
+    """The server's own distributions over the measure window, from the histogram diffs.
+
+    For a client that does not stream (a coding agent under ``perf observe``) these
+    are the only TTFT, ITL, queue, prefill and decode numbers. Means are exact;
+    percentiles come from buckets, so they are given as [lower, upper] bounds.
+    Units follow the metric name (``..._seconds`` or ``..._tokens``).
+    """
+    for row in hist_windows.itertuples():
+        if not row.n:
+            continue
+        name = "server_" + str(row.metric).removeprefix("vllm:")
+        d.set(name + "_n", int(row.n))
+        if pd.notna(row.mean_s):
+            d.set(name + "_mean", float(row.mean_s))
+        for q in (50, 95, 99):
+            for side in ("lower", "upper"):
+                v = getattr(row, f"p{q}_{side}", None)
+                if v is not None and pd.notna(v):
+                    d.set(f"{name}_p{q}_{side}", float(v))
+
+
 def all_metrics(requests: pd.DataFrame, server: pd.DataFrame, gpu_df: pd.DataFrame,
                 devices: pd.DataFrame, grid: pd.DataFrame, manifest: dict,
                 server_wide: pd.DataFrame | None = None,
@@ -373,6 +397,7 @@ def all_metrics(requests: pd.DataFrame, server: pd.DataFrame, gpu_df: pd.DataFra
         if len(row) and pd.notna(row.mean_s.iloc[0]):
             server_e2e = float(row.mean_s.iloc[0])
             d.set("server_mean_e2e_s", server_e2e)
+        server_histograms(hist_windows, d)
     littles_law(measured, server_wide, window, d, server_mean_e2e_s=server_e2e)
     gpu(gpu_df, devices, duration, int(d.values.get("output_tokens_total") or 0),
         float(slo.get("usd_per_gpu_hour", 0.0)), d)

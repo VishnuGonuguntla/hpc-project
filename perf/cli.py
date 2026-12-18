@@ -104,6 +104,35 @@ def cmd_run(args) -> int:
     return 0
 
 
+def cmd_observe(args) -> int:
+    """Collect while another client (a coding agent) sends the requests; see perf/observe.py."""
+    from perf.observe import read_requests
+    from perf.runner import Runner
+    args.workload = None              # no load of ours; the label names the run instead
+    args.set = [*(args.set or []), f"workload.name={json.dumps(args.label)}",
+                "workload.warmup_requests=0"]
+    spec = _spec_from_args(args)
+    runner = Runner(spec, runs_root=args.runs_root)
+
+    async def client_runs() -> list[dict]:
+        print(f"PERF_READY {runner.paths.root}", flush=True)
+        await asyncio.to_thread(sys.stdin.read)          # EOF: the client is done
+        return read_requests(args.requests)
+
+    manifest = asyncio.run(runner.run(external=client_runs))
+    print(f"status : {manifest['status']}")
+    if manifest["invalid_reasons"]:
+        print(f"INVALID: {', '.join(manifest['invalid_reasons'])}")
+    print(f"counts : {manifest['counts']}")
+    rc = 0
+    if not args.no_analyze:
+        print()
+        rc = cmd_analyze(argparse.Namespace(run=str(runner.paths.root), runs_root=args.runs_root,
+                                            json=False, validate=True, force=False))
+    print(f"PERF_RUN {runner.paths.root}", flush=True)
+    return rc
+
+
 def cmd_analyze(args) -> int:
     from perf.analysis.run import open_run
     from perf.ingest.validate import validate
@@ -126,6 +155,7 @@ def cmd_analyze(args) -> int:
         print("WARNING: --force on an invalid run; these numbers are not trustworthy")
     groups = {
         "latency (client-side ground truth)": ("ttft_", "e2e_", "tpot_", "itl_"),
+        "server-side distributions (histogram diffs; percentiles are bucket bounds)": ("server_",),
         "throughput": ("requests_per_s", "output_tokens_per_s", "prompt_tokens_per_s",
                        "mean_output_tokens", "mean_prompt_tokens", "error_rate", "duration_s"),
         "goodput": ("slo_", "goodput_"),
@@ -283,6 +313,20 @@ def main(argv: list[str] | None = None) -> int:
             s.add_argument("--rates", help="comma-separated request rates")
             s.add_argument("--concurrency", help="comma-separated concurrency values")
         s.set_defaults(func=fn)
+
+    ob = sub.add_parser("observe", help="collect while another client sends the requests")
+    ob.add_argument("--requests", required=True, type=Path,
+                    help="JSON lines the client writes, one per model request")
+    ob.add_argument("--label", default="agent", help="names the run folder (in place of the workload)")
+    ob.add_argument("--config", default="config")
+    ob.add_argument("--model", help="model profile in config/models/ (optional)")
+    ob.add_argument("--runs-root", default="runs")
+    ob.add_argument("--base-url")
+    ob.add_argument("--set", action="append", metavar="section.key=json",
+                    help="override a spec field, e.g. --set server.model='\"Qwen/Qwen3-4B\"'")
+    ob.add_argument("--no-collect", action="store_true")
+    ob.add_argument("--no-analyze", action="store_true")
+    ob.set_defaults(func=cmd_observe)
 
     a = sub.add_parser("analyze", help="summarize a run")
     a.add_argument("run", nargs="?")

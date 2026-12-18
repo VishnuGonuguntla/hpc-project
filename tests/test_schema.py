@@ -33,3 +33,21 @@ def test_list_column_survives(tmp_path):
     path = write(tmp_path / "r.parquet", rows, schema.REQUESTS)
     back = pq.read_table(path).to_pylist()
     assert list(back[0]["itl_s"]) == [0.01, 0.02, 0.03]
+
+
+def test_nan_in_int_column_is_null():
+    """A grid bin without a GPU sample: via a DataFrame its int column holds NaN."""
+    import pandas as pd
+    rows = pd.DataFrame([{"run_id": "r", "t_unix": 0.0, "mem_used_bytes_max": 5},
+                         {"run_id": "r", "t_unix": 1.0}]).to_dict("records")
+    col = to_table(rows, schema.GRID).column("mem_used_bytes_max").to_pylist()
+    assert col == [5, None]
+
+
+def test_grid_without_measure_window():
+    import pandas as pd
+    from perf.analysis.align import to_grid
+    req = pd.DataFrame({"t_send_unix": [0.0, 0.5], "t_last_token_unix": [0.4, 0.9],
+                        "success": [True, True]})
+    grid = to_grid(req, pd.DataFrame(), pd.DataFrame(), "r")
+    assert grid.phase.isna().all()

@@ -43,13 +43,18 @@ You need only one of the two engine images.
 git clone https://github.com/VishnuGonuguntla/hpc-project.git
 cd hpc-project
 git checkout perf_stack        # has laptop/: this guide, perfstack.def and bench.sh
-mkdir -p ~/sif
 ```
 
 Run every command below from this folder, the root of the `perf_stack` checkout. `perf` reads
 `config/` from the current folder and writes `runs/` there.
 
 ## 2. Build the harness image
+
+Apptainer does not create the output folder, so make it first:
+
+```bash
+mkdir -p ~/sif
+```
 
 ```bash
 apptainer build ~/sif/perfstack.sif laptop/perfstack.def
@@ -227,18 +232,7 @@ apptainer exec ~/sif/perfstack.sif python -c "import duckdb; print(duckdb.sql(\"
 | GPU engine: *CUDA driver version is insufficient* | update the NVIDIA driver, or pull an older `vllm/vllm-openai` tag |
 | GPU engine: out of memory at start | lower `GPU_MEM` and `MAX_LEN`, or use a smaller `MODEL` |
 | engine log: 401 or a gated-model error from Hugging Face | the Qwen models need no token; for a gated model, `export APPTAINERENV_HF_TOKEN=<your token>` first |
-| run ends with `ArrowInvalid: Could not convert nan ... to int64` | a `perf_stack` bug, see below. The measured data is already saved |
 | `MetricContractError: missing required metrics` | the vLLM version serves different metric names; this check exists on purpose, so report it instead of working around it |
-
-### Known bug in perf_stack: about 1 run in 6 crashes at the end
-
-The crash comes from the analysis step after the run (`write_derived` in `perf/analysis/run.py`).
-On the 1-second timeline (`grid.parquet`), a second with no GPU sample gets NaN in an int64
-column such as `mem_used_bytes_max`, and `perf/ingest/writer.py` cannot store NaN in an int64
-column. `requests.parquet`, the server and GPU samples and `raw/` are already written; only
-`grid.parquet` and `summary.json` are missing. Re-running does not help, because the NaN is in
-that run's data. In testing it happened in 1 of 6 mock runs. The fix belongs in `to_table` in
-`writer.py`: turn NaN into None before building the column.
 
 ## Why not slurm/setup.sh from node?
 

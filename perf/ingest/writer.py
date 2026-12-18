@@ -6,6 +6,7 @@ Every table goes through here so a column can never drift from
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -29,6 +30,10 @@ def to_table(rows: Sequence[dict], schema: pa.Schema) -> pa.Table:
     cols = {}
     for field in schema:
         values = [row.get(field.name) for row in rows]
+        if not pa.types.is_floating(field.type):
+            # rows that came through a DataFrame carry NaN where a key was missing; in a
+            # non-float column that is a null, and pyarrow refuses to convert NaN to int
+            values = [None if isinstance(v, float) and math.isnan(v) else v for v in values]
         cols[field.name] = pa.array(values, type=field.type)
     return pa.table(cols, schema=schema)
 

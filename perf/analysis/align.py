@@ -148,7 +148,7 @@ def to_grid(requests: pd.DataFrame, server: pd.DataFrame, gpu: pd.DataFrame,
 
     for i in range(len(edges) - 1):
         a, b = edges[i], edges[i + 1]
-        pannotationshase = None
+        phase = None
         if measure_window is not None:
             m0, m1 = measure_window
             phase = "measure" if (a >= m0 - bin_s / 2 and a < m1) else "other"

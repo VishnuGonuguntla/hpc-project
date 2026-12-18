@@ -39,7 +39,9 @@ case $engine in
   *) echo "engine must be mock, cpu or gpu"; exit 2 ;;
 esac
 engine_pid=$!
-trap 'kill $engine_pid 2>/dev/null; wait $engine_pid 2>/dev/null' EXIT
+# stopping the engine makes `wait` return 143 (SIGTERM), and set -e also applies in this trap:
+# `|| true`, then exit with the benchmark's own code
+trap 'rc=$?; kill $engine_pid 2>/dev/null; wait $engine_pid 2>/dev/null || true; exit $rc' EXIT
 echo "engine $engine starting (log: $log)"
 
 # first start downloads the model to ~/.cache/huggingface, so allow up to 20 min

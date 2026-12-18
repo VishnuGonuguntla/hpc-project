@@ -1,0 +1,10 @@
+# Open-loop Poisson arrivals: the shape that finds the latency knee.
+# `perf sweep` overrides request_rate per cell.
+n_requests = 300
+warmup_requests = 20
+concurrency = 64
+request_rate = 8.0
+input_len = 1024
+output_len = 128
+input_len_jitter = 0.3
+seed = 1234

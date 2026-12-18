@@ -1,0 +1,9 @@
+# smoke, sized for vLLM on a laptop CPU and small models with a 2048-token context
+# (TinyLlama). input_len is in words of the built-in client, and each word is about 6
+# tokens (load generator bug, see laptop/README.md), so 128 here is ~770 real tokens.
+n_requests = 16
+warmup_requests = 2
+concurrency = 4
+input_len = 128
+output_len = 32
+seed = 1234

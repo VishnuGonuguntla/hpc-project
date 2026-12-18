@@ -1,0 +1,18 @@
+# Qwen3-8B on a single A100 80GB. BF16: A100 has no FP8.
+base_url = "http://127.0.0.1:8000"
+model = "Qwen/Qwen3-8B"
+dtype = "bfloat16"
+tensor_parallel_size = 1
+max_num_seqs = 256
+max_model_len = 32768
+gpu_memory_utilization = 0.90
+enable_prefix_caching = true
+launch = [
+  "vllm", "serve", "Qwen/Qwen3-8B",
+  "--port", "8000",
+  "--dtype", "bfloat16",
+  "--max-num-seqs", "256",
+  "--max-model-len", "32768",
+  "--gpu-memory-utilization", "0.90",
+  "--enable-prefix-caching",
+]

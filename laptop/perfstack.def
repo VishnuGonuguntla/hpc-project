@@ -1,0 +1,30 @@
+# The perfstack harness (load generator, /metrics scraper, GPU agent, analysis) as one image.
+# Build from the root of a perf_stack checkout, so %files picks up its code:
+#   git checkout perf_stack
+#   apptainer build perfstack.sif /path/to/laptop/perfstack.def
+Bootstrap: docker
+From: python:3.12-slim
+
+%files
+    pyproject.toml /opt/perfstack/pyproject.toml
+    perf           /opt/perfstack/perf
+    config         /opt/perfstack/config
+    tests          /opt/perfstack/tests
+
+%post
+    # -e (editable): perf/gpus.py reads config/gpus.toml next to its source folder, so the code
+    # has to stay in /opt/perfstack instead of being copied to site-packages
+    pip install --no-cache-dir -e "/opt/perfstack[gpu,analysis]" pytest hypothesis
+    # nvidia-ml-py is only a library: with --nv it finds the host driver, without it the
+    # GPU agent falls back to its synthetic backend
+
+%environment
+    export PYTHONUNBUFFERED=1
+
+%runscript
+    # apptainer run perfstack.sif <args>  ==  perf <args>
+    exec perf "$@"
+
+%help
+    perf doctor | mock | run | sweep | analyze | validate | list
+    Run from a folder with config/ (or pass --config /opt/perfstack/config); runs go to ./runs.

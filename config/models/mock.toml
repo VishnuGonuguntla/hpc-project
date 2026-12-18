@@ -1,0 +1,5 @@
+# The fake vLLM server. Used for GPU-less development and the Stage-1 test.
+base_url = "http://127.0.0.1:8100"
+model = "mock/Qwen3-8B"
+max_num_seqs = 16
+enable_prefix_caching = true

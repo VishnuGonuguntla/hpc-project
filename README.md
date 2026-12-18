@@ -36,3 +36,6 @@ New engine or agent: add a case in `slurm/lib.sh` (`start_engine`, `run_agent`) 
 A task is `tasks/<name>/` with `prompt.md`, `files/` and `check.py`.
 
 How it all fits together: [docs/pipeline.md](docs/pipeline.md). Tests: `uv run pytest`.
+
+Performance stack (vLLM `/metrics` scraper, GPU sampler, load generator, analysis; from branch
+`perf_stack`): [docs/perfstack.md](docs/perfstack.md), code in `perf/`, tests in `tests/`.

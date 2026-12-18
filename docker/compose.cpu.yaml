@@ -1,0 +1,29 @@
+# Stage 2: real vLLM on CPU, so metric names and bucket edges can be confirmed
+# without a GPU.
+#
+#   docker compose -f docker/compose.cpu.yaml up --build -d
+#   perf run --model vllm-cpu --workload smoke --base-url http://127.0.0.1:8000
+#   perf capture-fixtures --base-url http://127.0.0.1:8000   # freeze the snapshot
+services:
+  vllm-cpu:
+    build:
+      context: ..
+      dockerfile: docker/vllm-cpu.Dockerfile
+      args:
+        VLLM_VERSION: ${VLLM_VERSION:-v0.11.0}
+    ports: ["8000:8000"]
+    environment:
+      MODEL: ${MODEL:-Qwen/Qwen2.5-0.5B-Instruct}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    shm_size: "2gb"
+    healthcheck:
+      # /metrics, not /health: if metrics are not being served there is nothing to measure
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/metrics | grep -q 'vllm:' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 180s
+volumes:
+  hf-cache:

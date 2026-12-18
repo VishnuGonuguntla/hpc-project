@@ -1,0 +1,19 @@
+# A Slurm cluster. Node discovery reads SLURM_JOB_NODELIST from the job's own
+# environment, so no Slurm binaries are needed on the client.
+#
+# `--overlap` is not optional: without it the sampler step cannot share the
+# allocation with the vLLM job already running on the node.
+[transport]
+kind = "srun"
+nodelist = "${SLURM_JOB_NODELIST}"
+
+[discovery]
+kind = "slurm"
+port = 8000
+
+[gpu]
+backend = "auto"
+interval_ms = 100
+
+[launch]
+lock_clocks = false        # usually needs root, which a job step rarely has

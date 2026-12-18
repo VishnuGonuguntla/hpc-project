@@ -1,0 +1,9 @@
+# Models for laptop runs. Download them all with:  python3 laptop/pull_models.py
+# Add a line to add a model. Use the name with bench.sh:  MODEL=tinyllama-1.1b bash laptop/bench.sh cpu cpu-smoke
+#
+# revision: a commit of the Hugging Face repo, or "latest". "latest" is pinned at the first pull
+# (laptop/models.lock records the commit) and only moves with: python3 laptop/pull_models.py --update
+#
+# name            Hugging Face id                        revision   context (max tokens)
+qwen2.5-0.5b      Qwen/Qwen2.5-0.5B-Instruct             latest     32768
+tinyllama-1.1b    TinyLlama/TinyLlama-1.1B-Chat-v1.0     latest     2048

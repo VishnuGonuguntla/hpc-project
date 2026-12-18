@@ -1,0 +1,101 @@
+# Static peak specs for roofline / MBU / MFU. Keyed by SKU.
+#
+# All FLOPS figures are DENSE. NVIDIA's product pages print figures "with
+# sparsity" (2x), and using those is the most common error in tables like this.
+# Where a value was derived by halving a published sparse figure it is marked
+# `derived = true`; where NVIDIA does not publish it at all it is left absent and
+# analysis reports "unavailable" rather than guessing.
+#
+# `match` entries are substrings tested against NVML's device name.
+
+[a40]
+name = "NVIDIA A40"
+match = ["A40"]
+memory_gb = 48
+memory_type = "GDDR6"
+peak_hbm_bw_gbps = 696.0
+# peak_flops_bf16: NOT published on NVIDIA's A40 product page. Source it from the
+# A40 datasheet before reporting any A40 MFU number.
+supports_fp8 = false
+nvlink_bw_gbps = 112.5
+nvlink_is_bridge_only = true      # 2-slot bridge, no fabric: TP>2 crosses PCIe
+tdp_w = 300
+mig_capable = false
+arch = "Ampere"
+
+[a100-40-pcie]
+name = "NVIDIA A100-PCIE-40GB"
+match = ["A100-PCIE-40GB", "A100 40GB PCIe"]
+memory_gb = 40
+memory_type = "HBM2"
+# Not on NVIDIA's current product page (which covers only the 80GB parts).
+supports_fp8 = false
+mig_capable = true
+arch = "Ampere"
+
+[a100-80-pcie]
+name = "NVIDIA A100 80GB PCIe"
+match = ["A100 80GB PCIe", "A100-PCIE-80GB"]
+memory_gb = 80
+memory_type = "HBM2e"
+peak_hbm_bw_gbps = 1935.0
+peak_flops_bf16 = 312.0
+derived = false                   # published unstarred, i.e. already dense
+supports_fp8 = false
+nvlink_bw_gbps = 600.0
+nvlink_is_bridge_only = true
+tdp_w = 300
+mig_capable = true
+mig_max_instances = 7
+arch = "Ampere"
+
+[a100-80-sxm]
+name = "NVIDIA A100-SXM4-80GB"
+match = ["A100-SXM4-80GB", "A100 80GB SXM", "Synthetic A100-SXM4-80GB"]
+memory_gb = 80
+memory_type = "HBM2e"
+peak_hbm_bw_gbps = 2039.0
+peak_flops_bf16 = 312.0
+derived = true                    # page prints 624 with sparsity
+supports_fp8 = false
+nvlink_bw_gbps = 600.0
+nvlink_is_bridge_only = false
+tdp_w = 400
+max_tdp_w = 500                   # configurable: record the applied limit
+mig_capable = true
+mig_max_instances = 7
+arch = "Ampere"
+
+[h100-80-sxm]
+name = "NVIDIA H100 80GB HBM3"
+match = ["H100 80GB HBM3", "H100-SXM", "H100 SXM"]
+memory_gb = 80
+memory_type = "HBM3"
+peak_hbm_bw_gbps = 3350.0
+peak_flops_bf16 = 989.0
+peak_flops_fp8 = 1979.0
+derived = true                    # page prints 1979 / 3958 with sparsity
+supports_fp8 = true
+nvlink_bw_gbps = 900.0
+nvlink_is_bridge_only = false
+tdp_w = 700                       # configurable
+mig_capable = true
+mig_max_instances = 7
+arch = "Hopper"
+
+[h100-nvl]
+name = "NVIDIA H100 NVL"
+match = ["H100 NVL"]
+memory_gb = 94
+memory_type = "HBM3"
+peak_hbm_bw_gbps = 3900.0
+peak_flops_bf16 = 835.0
+peak_flops_fp8 = 1671.0
+derived = true
+supports_fp8 = true
+nvlink_bw_gbps = 600.0
+nvlink_is_bridge_only = true
+tdp_w = 400
+mig_capable = true
+mig_max_instances = 7
+arch = "Hopper"

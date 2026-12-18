@@ -36,6 +36,9 @@ require() {  # require [file...]: stop at once if setup.sh has not run
     [ -e "$f" ] || { echo "FATAL: missing $f (run slurm/setup.sh $arch first)"; exit 1; }
   done
   command -v apptainer >/dev/null || module load apptainer
+  if [ "$CPU_STATS" = 1 ] && ! command -v python3 >/dev/null; then
+    echo "no python3 on this host, so no CPU stats (CPU_STATS=0)"; CPU_STATS=0
+  fi
 }
 
 new_key() { head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9'; }
@@ -49,7 +52,9 @@ free_port() {  # shortcut: another process can take the port before we bind it; 
 box() {  # box <name> <apptainer exec args...>: container with its own /tmp and $HOME under $scratch
   local name=$1; shift
   mkdir -p "$scratch/$name/home"
-  local cmd=(apptainer exec --cleanenv --containall --workdir "$scratch/$name" --home "$scratch/$name/home:/home/void" "$@")
+  # box_wrap (a caller's local): a host command in front, e.g. record/rusage.py
+  local cmd=(${box_wrap[@]+"${box_wrap[@]}"} apptainer exec --cleanenv --containall --workdir "$scratch/$name"
+             --home "$scratch/$name/home:/home/void" "$@")
   # started with &: replace the subshell, so $! is apptainer itself and the stop signals reach it
   if [ "$BASHPID" != "$$" ]; then exec "${cmd[@]}"; else "${cmd[@]}"; fi
 }
@@ -112,12 +117,15 @@ write_manifest() {
  "batch": "${batch:-}", "max_len": $MAX_LEN, "kv_cache_tokens": ${kv_tokens:-null}, "kv_max_concurrency": ${kv_conc:-null},
  "internet": "$internet", "serve_run": "${serve_run:-}", "perf": "${perf:-off}", "perf_run": "${perf_run:-}",
  "perf_failed_checks": ${perf_fails:-null}, "commit": "$commit",
+ "collectors": "PERF=$PERF PERF_GPU=$PERF_GPU CPU_STATS=$CPU_STATS KV_METRICS=$KV_METRICS HWPERF=$HWPERF",
  "started": $started, "ended": $(date +%s), "job_end_time": "${SLURM_JOB_END_TIME:-}"}
 EOF
 }
 
 start_engine() {  # GPU; OpenAI API on 127.0.0.1:$engine_port, only with $upstream_key; log engine.log
   engine_port=$(free_port)
+  local kv_metrics=
+  [ "$KV_METRICS" = 1 ] && kv_metrics=--kv-cache-metrics
   echo "===== $ENGINE $ENGINE_TAG, $MODEL"
   case $ENGINE in
     vllm)
@@ -126,7 +134,7 @@ start_engine() {  # GPU; OpenAI API on 127.0.0.1:$engine_port, only with $upstre
       APPTAINERENV_DO_NOT_TRACK=1 \
         box engine --nv --bind "$model_dir:/model:ro" "$engine_sif" \
         vllm serve /model --served-model-name "$MODEL_NAME" --host 127.0.0.1 --port "$engine_port" \
-        --max-model-len "$MAX_LEN" --enable-auto-tool-choice $ENGINE_ARGS > "$out/engine.log" 2>&1 & ;;
+        --max-model-len "$MAX_LEN" --enable-auto-tool-choice $ENGINE_ARGS $kv_metrics > "$out/engine.log" 2>&1 & ;;
   esac
   engine_pid=$!
   pids+=($!)
@@ -164,6 +172,18 @@ start_perf() {  # perf_stack `perf observe`: vLLM /metrics and GPU samples into 
   perf=failed
   touch "$scratch/perf.stop"
   echo "perf_stack collectors did not start (the run goes on): $(tail -1 "$out/perf.log")"
+}
+
+start_hwperf() {  # LIKWID L3 and MEM counters on all cores of the job, 1 s steps, until finish stops it
+  [ "$HWPERF" = 1 ] || return 0
+  command -v likwid-perfctr >/dev/null || module load likwid
+  local cpus
+  cpus=$(taskset -cp $$ | sed 's/.*: //')
+  echo "===== LIKWID on cores $cpus"
+  # -c counts on these cores without pinning anything; the two groups take turns each second.
+  # Zen2: L3 and MEM counters exist per CCX / socket, so values sit on each one's first core
+  likwid-perfctr -c "$cpus" -g L3 -g MEM -t 1s sleep 2147483647 > "$out/likwid.txt" 2>&1 &
+  pids+=($!)
 }
 
 stop_perf() {  # every model request of this job -> perf; perf drains the engine and writes its run
@@ -280,6 +300,8 @@ EOF
     agent_rc=$?
     trap stopped INT
   else
+    local box_wrap=()  # CPU_STATS: rusage of the agent and every tool process it started
+    [ "$CPU_STATS" = 1 ] && box_wrap=(python3 "$repo/record/rusage.py" "$out/cpu-agent.json")
     box agent "${mounts[@]}" "$agent_sif" "${cmd[@]}" "$(cat "$task_dir/prompt.md")" \
       > "$out/agent.jsonl" 2> "$out/agent.stderr.log" < /dev/null &
     pids+=($!)

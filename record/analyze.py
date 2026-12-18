@@ -126,7 +126,10 @@ def hf_tokenizer(model, revision):
 
     def encode(req):
         if not isinstance(req, dict) or "messages" not in req:
-            return None  # shortcut: chat/completions only; responses API and /completions get no token columns
+            # shortcut: chat/completions only. Codex (Responses API) tried 2026-12-18: flattening its
+            # namespace tools gets within 337-448 of vLLM's 8,426 tokens, not exact; needs vLLM's own
+            # responses->chat conversion. Its cached_tokens (from the engine) are exact anyway
+            return None
         ids = tok.apply_chat_template(chat_messages(req), tools=req.get("tools"), add_generation_prompt=True,
                                       tokenize=True)
         return np.asarray(ids if isinstance(ids, list) else ids["input_ids"])
@@ -141,7 +144,7 @@ def common_prefix(a, b):
 
 
 def request_rows(run_id, engine_run, records, encode):
-    rows, seen_calls, prev = [], set(), None
+    rows, seen_calls, prev, last_end = [], set(), None, None
     for i, rec in enumerate(sorted(records, key=lambda r: r["t_start"])):
         evs = events(rec)
         usage, finish, calls = summary(evs)
@@ -157,6 +160,8 @@ def request_rows(run_id, engine_run, records, encode):
             "success": rec.get("status") == 200 and "error" not in rec, "error": rec.get("error"),
             "stream": isinstance(req, dict) and req.get("stream") is True,
             "t_send_unix": t0, "t_end_unix": rec.get("t_end"),
+            # tools, the agent's own work (and a human in chat) since the previous answer; < 0: in parallel
+            "gap_before_s": t0 - last_end if last_end is not None else None,
             "t_first_token_unix": t0 + times[0] if times else None,
             "t_last_token_unix": t0 + times[-1] if times else None,
             "ttft_s": times[0] if times else None,
@@ -175,6 +180,7 @@ def request_rows(run_id, engine_run, records, encode):
         })
         seen_calls.update(calls)
         prev = ids if ids is not None else prev
+        last_end = max(last_end or 0, rec.get("t_end") or t0)
     return rows
 
 
@@ -239,7 +245,9 @@ GAUGES = {"vllm:kv_cache_usage_perc": "kv_usage", "vllm:num_requests_running": "
           "vllm:num_requests_waiting": "waiting"}
 COUNTERS = {"vllm:num_preemptions_total": "preemptions", "vllm:prefix_cache_hits_total": "prefix_hits",
             "vllm:prefix_cache_queries_total": "prefix_queries", "vllm:estimated_flops_per_gpu_total": "flops",
-            "vllm:estimated_read_bytes_per_gpu_total": "read_bytes"}
+            "vllm:estimated_read_bytes_per_gpu_total": "read_bytes",
+            "process_cpu_seconds_total": "api_cpu_s"}  # vLLM's API server process (not EngineCore)
+KV_BLOCK = ("kv_block_lifetime_seconds", "kv_block_idle_before_evict_seconds", "kv_block_reuse_gap_seconds")
 
 
 def perf_tables(run_dir, manifest):
@@ -247,15 +255,26 @@ def perf_tables(run_dir, manifest):
     p = run_dir / manifest["perf_run"] if manifest.get("perf_run") else None
     if p is None or not (p / "summary.json").exists():
         return None
-    s = pd.read_parquet(p / "server_samples.parquet", columns=["t_unix", "metric", "value"])
-    s = s[s["metric"].isin(list(GAUGES) + list(COUNTERS))].astype({"t_unix": float})  # merge_asof key
+    raw = pd.read_parquet(p / "server_samples.parquet", columns=["t_unix", "metric", "value"])
+    s = raw[raw["metric"].isin(list(GAUGES) + list(COUNTERS))].astype({"t_unix": float})  # merge_asof key
+    total = lambda m: raw[raw["metric"] == m].groupby("t_unix")["value"].sum()
+    kv_blocks = {}  # KV_METRICS=1: mean of each histogram over the run (perf does not diff these)
+    for h in KV_BLOCK:
+        sums, counts = total(f"vllm:{h}_sum"), total(f"vllm:{h}_count")
+        n = counts.max() - counts.min() if len(counts) else 0
+        kv_blocks[h] = (sums.max() - sums.min()) / n if n else None
+    dev = pd.read_parquet(p / "devices.parquet") if (p / "devices.parquet").exists() else pd.DataFrame()
+    if "owned_by_server" in dev and dev["owned_by_server"].any():
+        dev = dev[dev["owned_by_server"]]
     server = (s.pivot_table(index="t_unix", columns="metric", values="value", aggfunc="sum")
               .rename(columns=GAUGES | COUNTERS).reset_index().sort_values("t_unix"))
     # shortcut: energy summed over all GPUs of the job by sample time; fine for one GPU, align per GPU for TP
     energy = (pd.read_parquet(p / "gpu_samples.parquet", columns=["t_unix", "energy_mj"])
               .groupby("t_unix")["energy_mj"].sum().reset_index().dropna())
+    peak = lambda c: float(dev[c].iloc[0]) if c in dev and len(dev) and pd.notna(dev[c].iloc[0]) else None
     return {"summary": json.loads((p / "summary.json").read_text()).get("metrics", {}),
-            "server": server, "energy": energy}
+            "server": server, "energy": energy, "kv_blocks": kv_blocks,
+            "peak_tflops": peak("peak_flops_bf16"), "peak_gbps": peak("peak_hbm_bw_gbps")}
 
 
 def add_server_state(requests, perf):
@@ -289,14 +308,69 @@ def perf_columns(row, req, perf):
     delta = lambda c: srv[c].max() - srv[c].min() if c in srv else None
     hits, queries = delta("prefix_hits"), delta("prefix_queries")
     row.update({f"{c}_max": srv[c].max() if c in srv else None for c in ("kv_usage", "running", "waiting")})
+    flops, read, secs = delta("flops"), delta("read_bytes"), own["summary"].get("duration_s")
     row.update({"preemptions": delta("preemptions"), "engine_prefix_hit": hits / queries if queries else None,
-                "engine_flops": delta("flops"), "engine_read_bytes": delta("read_bytes")})
+                "engine_flops": flops, "engine_read_bytes": read, "engine_api_cpu_s": delta("api_cpu_s"),
+                # vLLM's own FLOP/byte estimates (--enable-mfu-metrics) over perf's window, per GPU
+                "mfu": flops / (secs * own["peak_tflops"] * 1e12) if flops and secs and own["peak_tflops"] else None,
+                "mbu": read / (secs * own["peak_gbps"] * 1e9) if read and secs and own["peak_gbps"] else None})
+    row.update({f"{h.removesuffix('_seconds')}_mean_s": v for h, v in own["kv_blocks"].items()})
     return row
 
 
+def tool_rows(run_id, agent, path):
+    """One row per tool call from the agent's own event log (agent.jsonl), for Pi, OpenCode and Codex."""
+    rows = []
+    for line in path.read_text().splitlines() if path.exists() else []:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        row = None
+        if ev.get("type") == "tool_execution_end":  # Pi: only the duration, no start time
+            ms = ev.get("durationMs")
+            row = {"call_id": ev.get("toolCallId"), "tool": ev.get("toolName"), "t_start_unix": None,
+                   "duration_s": ms / 1000 if ms is not None else None, "error": bool(ev.get("isError"))}
+        elif ev.get("type") == "tool_use":  # OpenCode: start and end in ms
+            part, state = ev.get("part") or {}, (ev.get("part") or {}).get("state") or {}
+            t = state.get("time") or {}
+            row = {"call_id": part.get("callID"), "tool": part.get("tool"),
+                   "t_start_unix": t["start"] / 1000 if t.get("start") else None,
+                   "duration_s": (t["end"] - t["start"]) / 1000 if t.get("start") and t.get("end") else None,
+                   "error": state.get("status") == "error"}
+        elif ev.get("type") == "item.completed":  # Codex
+            # shortcut: Codex's events carry no times, so no duration; timestamp stdout lines if needed
+            item = ev.get("item") or {}
+            if item.get("type") == "command_execution":
+                row = {"call_id": item.get("id"), "tool": "shell", "t_start_unix": None, "duration_s": None,
+                       "error": item.get("exit_code") not in (0, None), "exit_code": item.get("exit_code")}
+            elif item.get("type") == "tool_call":  # e.g. a tool Codex does not offer (job 1922827: apply_patch)
+                row = {"call_id": item.get("id"), "tool": item.get("tool"), "t_start_unix": None,
+                       "duration_s": None, "error": True}
+        if row:
+            rows.append({"run_id": run_id, "agent": agent, "exit_code": None} | row)
+    return rows
+
+
+def add_solved(runs):
+    """Per engine run: solved (passed agent runs on it), energy_per_solved_j, output_tokens_per_solved."""
+    if "perf_energy_j" not in runs or "passed" not in runs:
+        return runs
+    engine = runs["run_id"]
+    if "serve_run" in runs:  # agent runs of a batch or serve job name their engine run
+        engine = runs["serve_run"].where(runs["serve_run"].fillna("") != "", runs["run_id"])
+    solved = runs["run_id"].map((runs["passed"] == True).groupby(engine).sum()).replace(0, np.nan)  # noqa: E712
+    runs["solved"] = solved.where(runs["perf_energy_j"].notna())
+    runs["energy_per_solved_j"] = runs["perf_energy_j"] / runs["solved"]
+    if "output_tokens" in runs:
+        tokens = runs["run_id"].map(runs.groupby(engine)["output_tokens"].sum(min_count=1))
+        runs["output_tokens_per_solved"] = tokens / runs["solved"]
+    return runs
+
+
 def analyze(root, tokenizer=hf_tokenizer):
-    """tokenizer(model, revision) -> encode(request) -> token ids, or None (see hf_tokenizer)."""
-    req_frames, manifests, encoders, perf = [], [], {}, {}
+    """-> requests, runs, tools tables. tokenizer(model, revision) -> encode(request) -> token ids, or None."""
+    req_frames, manifests, encoders, perf, cpu, tools = [], [], {}, {}, {}, []
     for run in sorted(p for p in Path(root).iterdir() if p.is_dir()):
         mpath, lpath = run / "manifest.json", run / "llm.jsonl"
         if not mpath.exists() and not lpath.exists():
@@ -311,26 +385,41 @@ def analyze(root, tokenizer=hf_tokenizer):
                                                     encoders.get(key))))
         manifests.append(manifest)
         perf[run_id] = perf_tables(run, manifest)
+        tools += tool_rows(run_id, manifest.get("agent"), run / "agent.jsonl")
+        if (run / "cpu-agent.json").exists():  # CPU_STATS=1
+            cpu[run_id] = json.loads((run / "cpu-agent.json").read_text())
     requests = pd.concat(req_frames, ignore_index=True) if any(len(f) for f in req_frames) else pd.DataFrame()
     if not requests.empty:
         requests = add_server_state(add_shared_prefix(requests), perf)
+    tools = pd.DataFrame(tools)
     runs = []
     for m in manifests:
         req = requests[requests["run_id"] == m.get("run_id")] if not requests.empty else requests
-        runs.append(perf_columns(run_row(m, req), req, perf))
-    return requests, pd.DataFrame(runs)
+        row = perf_columns(run_row(m, req), req, perf)
+        c = cpu.get(m.get("run_id"))
+        if c:
+            row.update({f"agent_{k}": c[k] for k in ("user_s", "sys_s", "max_rss_kb", "nivcsw", "nvcsw")})
+            row["agent_cpu_util"] = (c["user_s"] + c["sys_s"]) / c["wall_s"] if c["wall_s"] else None
+        t = tools[tools["run_id"] == m.get("run_id")] if not tools.empty else tools
+        if not t.empty:
+            row.update({"tool_calls_logged": len(t), "tool_errors": int(t["error"].sum()),
+                        "tool_s": t["duration_s"].sum(min_count=1)})
+        runs.append(row)
+    return requests, add_solved(pd.DataFrame(runs)), tools
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("root", help="folder that holds run folders, e.g. results/")
-    parser.add_argument("--out", help="where to write the two tables (default: root)")
+    parser.add_argument("--out", help="where to write the tables (default: root)")
     args = parser.parse_args()
-    requests, runs = analyze(args.root)
+    requests, runs, tools = analyze(args.root)
     out = Path(args.out or args.root)
     requests.to_parquet(out / "requests.parquet", index=False)
     runs.to_parquet(out / "runs.parquet", index=False)
-    print(f"{len(runs)} runs, {len(requests)} requests -> {out}/runs.parquet, {out}/requests.parquet")
+    tools.to_parquet(out / "tools.parquet", index=False)
+    print(f"{len(runs)} runs, {len(requests)} requests, {len(tools)} tool calls -> {out}/"
+          "runs.parquet, requests.parquet, tools.parquet")
     cols = [c for c in ("run_id", "mode", "status", "passed", "requests", "prompt_tokens", "cache_hit",
                         "shared_prefix", "history_rewrites", "repeated_tool_calls", "token_check_failed",
                         "context_max", "model_s", "outside_model_s") if c in runs]

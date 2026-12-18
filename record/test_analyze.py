@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from record.analyze import analyze, chat_messages, common_prefix, events
+from record.analyze import analyze, chat_messages, common_prefix, events, tool_rows
 
 
 def char_tokens(model, revision):
@@ -49,7 +49,7 @@ def test_requests_and_run_tables(tmp_path):
     (run / "llm.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     (run / "manifest.json").write_text(json.dumps({"run_id": "run1", "mode": "agent", "passed": True, "model": "m"}))
 
-    requests, runs = analyze(tmp_path, char_tokens)
+    requests, runs, _ = analyze(tmp_path, char_tokens)
     a, b = requests.to_dict("records")
     assert a["ttft_s"] == 0.2 and a["itl_s"] == pytest.approx([0.1]) and a["tool_calls"] == 1
     assert a["finish_reason"] == "tool_calls" and a["prompt_tokens"] == 100 and a["shared_prefix_tokens"] == 0
@@ -70,7 +70,7 @@ def test_non_streamed_response_and_missing_usage(tmp_path):
             "usage": {"prompt_tokens": 5, "completion_tokens": 1}}
     rec = {"t_start": 1.0, "t_end": 2.0, "status": 200, "request": {"messages": []}, "response": json.dumps(resp)}
     (run / "llm.jsonl").write_text(json.dumps(rec) + "\n")
-    requests, runs = analyze(tmp_path, lambda model, revision: None)
+    requests, runs, _ = analyze(tmp_path, lambda model, revision: None)
     (a,) = requests.to_dict("records")
     assert a["ttft_s"] is None and a["tool_calls"] == 1 and a["output_tokens"] == 1
     assert runs["cached_tokens"].isna().all()  # never reported: null, not 0
@@ -106,7 +106,7 @@ def test_shared_prefix_across_agents_rewrites_and_loops(tmp_path):
         (tmp_path / name).mkdir()
         (tmp_path / name / "llm.jsonl").write_text(lines(*recs))
         (tmp_path / name / "manifest.json").write_text(json.dumps({"run_id": name, "serve_run": serve, "model": "m"}))
-    requests, runs = analyze(tmp_path, char_tokens)
+    requests, runs, _ = analyze(tmp_path, char_tokens)
     b = requests[requests["run_id"] == "b"].to_dict("records")
     assert b[0]["shared_prefix_tokens"] == b[0]["template_tokens"]  # the same start as agent A's prompt
     assert [r["history_rewrite"] for r in b] == [None, False, True]
@@ -123,19 +123,48 @@ def test_perf_tables_join(tmp_path):
     p = eng / "perf/d/r"
     p.mkdir(parents=True)
     agent.mkdir()
-    (p / "summary.json").write_text(json.dumps({"metrics": {"energy_j": 300.0, "littles_law_residual": 0.01}}))
+    (p / "summary.json").write_text(json.dumps({"metrics": {"energy_j": 300.0, "littles_law_residual": 0.01,
+                                                             "duration_s": 10.0}}))
     rows = [(t, m, v) for t, kv, run, hits in [(10, 0.0, 0, 0), (12, 0.2, 1, 50), (14, 0.5, 2, 90)]
             for m, v in [("vllm:kv_cache_usage_perc", kv), ("vllm:num_requests_running", run),
-                         ("vllm:prefix_cache_hits_total", hits), ("vllm:prefix_cache_queries_total", 2 * hits)]]
+                         ("vllm:prefix_cache_hits_total", hits), ("vllm:prefix_cache_queries_total", 2 * hits),
+                         ("vllm:estimated_flops_per_gpu_total", hits * 1e12),
+                         ("vllm:kv_block_lifetime_seconds_sum", hits / 10), ("vllm:kv_block_lifetime_seconds_count", hits)]]
     pd.DataFrame(rows, columns=["t_unix", "metric", "value"]).to_parquet(p / "server_samples.parquet")
     pd.DataFrame({"t_unix": [10.0, 20.0], "energy_mj": [0.0, 1_000_000.0]}).to_parquet(p / "gpu_samples.parquet")
+    pd.DataFrame({"peak_flops_bf16": [300.0], "peak_hbm_bw_gbps": [1500.0]}).to_parquet(p / "devices.parquet")
     (eng / "manifest.json").write_text(json.dumps({"run_id": "batch", "mode": "batch", "perf_run": "perf/d/r"}))
-    (agent / "manifest.json").write_text(json.dumps({"run_id": "agent", "serve_run": "batch"}))
+    (agent / "manifest.json").write_text(json.dumps({"run_id": "agent", "serve_run": "batch", "passed": True}))
+    (agent / "cpu-agent.json").write_text(json.dumps({"user_s": 1.0, "sys_s": 0.5, "max_rss_kb": 2048,
+                                                      "nivcsw": 7, "nvcsw": 9, "wall_s": 3.0}))
     rec = lambda t: {"t_start": t, "t_end": t + 2, "status": 200, "method": "POST", "request": {}, "response": ""}
     (agent / "llm.jsonl").write_text(lines(rec(11.0), rec(13.0)))
-    requests, runs = analyze(tmp_path, lambda m, v: None)
+    requests, runs, _ = analyze(tmp_path, lambda m, v: None)
     assert list(requests["kv_usage_at_send"]) == [0.0, 0.2] and list(requests["running_at_send"]) == [0, 1]
+    assert requests["gap_before_s"].isna().iloc[0] and requests["gap_before_s"].iloc[1] == 0.0  # sent as the first one ended
     r = runs.set_index("run_id")
     assert r.loc["agent", "gpu_energy_j"] == pytest.approx(400.0)  # 11 s .. 15 s of 100 J/s
     assert r.loc["batch", "perf_energy_j"] == 300.0 and r.loc["batch", "kv_usage_max"] == 0.5
     assert r.loc["batch", "engine_prefix_hit"] == pytest.approx(0.5) and r.loc["batch", "running_max"] == 2
+    # 90e12 FLOPs in 10 s on a 300 TFLOPS GPU; 90 blocks lived 9 s in all
+    assert r.loc["batch", "mfu"] == pytest.approx(0.03) and r.loc["batch", "kv_block_lifetime_mean_s"] == pytest.approx(0.1)
+    assert r.loc["batch", "solved"] == 1 and r.loc["batch", "energy_per_solved_j"] == 300.0
+    assert r.loc["agent", "agent_cpu_util"] == pytest.approx(0.5) and r.loc["agent", "agent_nivcsw"] == 7
+
+
+def test_tool_rows_of_pi_opencode_and_codex(tmp_path):
+    events = {
+        "pi": [{"type": "tool_execution_start", "toolCallId": "a", "toolName": "bash"},
+               {"type": "tool_execution_end", "toolCallId": "a", "toolName": "bash", "durationMs": 250, "isError": True}],
+        "opencode": [{"type": "tool_use", "part": {"tool": "read", "callID": "b",
+                      "state": {"status": "completed", "time": {"start": 1000, "end": 1500}}}}],
+        "codex": [{"type": "item.completed", "item": {"id": "c", "type": "command_execution", "exit_code": 2}},
+                  {"type": "item.completed", "item": {"id": "d", "type": "tool_call", "tool": "apply_patch"}},
+                  {"type": "item.completed", "item": {"id": "e", "type": "agent_message", "text": "done"}}],
+    }
+    got = {}
+    for agent, evs in events.items():
+        (tmp_path / agent).write_text(lines(*evs))
+        got[agent] = [(r["tool"], r["duration_s"], r["error"], r["exit_code"]) for r in tool_rows("x", agent, tmp_path / agent)]
+    assert got == {"pi": [("bash", 0.25, True, None)], "opencode": [("read", 0.5, False, None)],
+                   "codex": [("shell", None, True, 2), ("apply_patch", None, True, None)]}

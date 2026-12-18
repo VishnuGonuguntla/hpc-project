@@ -185,8 +185,9 @@ uv run --extra analysis python record/analyze.py results/   # -> results/request
 
 | Table | One row per | Columns (besides run_id) |
 |---|---|---|
-| `requests.parquet` | model request | t_send/first_token/last_token/end, ttft_s, e2e_s, tpot_mean_s, itl_s (list), prompt_tokens, output_tokens, cached_tokens, template_tokens, shared_prefix_tokens, kept_prev_tokens, history_rewrite, finish_reason, tool_calls, tool_call_list, repeated_tool_calls, messages, success, http_status, engine_run; from perf_stack: kv_usage_at_send, running_at_send, waiting_at_send |
-| `runs.parquet` | run | the manifest, plus requests, token sums, cache_hit, shared_prefix, history_rewrites, repeated_tool_calls, token_check_failed, context_max, tool_calls, finish_length, wall_s, model_s (a request in flight), outside_model_s (tools, agent, human), TTFT p50/p95, ITL p50/p99; from perf_stack: gpu_energy_j (over the run's requests); engine runs also perf_* (perf's summary.json: energy_j, power, GPU util, clock droop, J/Mtok, queue/prefill/decode means, Little's law), kv_usage_max, running_max, waiting_max, preemptions, engine_prefix_hit, engine_flops, engine_read_bytes |
+| `requests.parquet` | model request | t_send/first_token/last_token/end, ttft_s, e2e_s, tpot_mean_s, itl_s (list), prompt_tokens, output_tokens, cached_tokens, template_tokens, shared_prefix_tokens, kept_prev_tokens, history_rewrite, finish_reason, tool_calls, tool_call_list, repeated_tool_calls, messages, success, http_status, engine_run, gap_before_s (time since the previous answer: tools, agent, human); from perf_stack: kv_usage_at_send, running_at_send, waiting_at_send |
+| `tools.parquet` | tool call (from `agent.jsonl`) | agent, call_id, tool, t_start_unix, duration_s, error, exit_code (Pi: duration; OpenCode: start + duration; Codex: no times) |
+| `runs.parquet` | run | the manifest, plus requests, token sums, cache_hit, shared_prefix, history_rewrites, repeated_tool_calls, token_check_failed, context_max, tool_calls, finish_length, wall_s, model_s (a request in flight), outside_model_s (tools, agent, human), TTFT p50/p95, ITL p50/p99; from perf_stack: gpu_energy_j (over the run's requests); engine runs also perf_* (perf's summary.json: energy_j, power, GPU util, clock droop, J/Mtok, queue/prefill/decode means, Little's law), kv_usage_max, running_max, waiting_max, preemptions, engine_prefix_hit, engine_flops, engine_read_bytes, engine_api_cpu_s, mfu, mbu, kv_block_*_mean_s (`KV_METRICS`), solved, energy_per_solved_j, output_tokens_per_solved; CPU_STATS: agent_user_s, agent_sys_s, agent_max_rss_kb, agent_nivcsw, agent_nvcsw, agent_cpu_util; from tools: tool_calls_logged, tool_errors, tool_s |
 
 - **TTFT and ITL** come from the arrival time of every streamed event (the proxy's `chunks`).
   Runs from before 2026-12-18 14:00 have no `chunks`, so these columns are empty for them.
@@ -211,9 +212,30 @@ uv run --extra analysis python record/analyze.py results/   # -> results/request
   is the GPU's energy counter over a run's requests; on a shared GPU overlapping agent runs each
   count all of it, so compare energy per engine run (`perf_energy_j`) or per solved task across jobs.
   `engine_flops` / `engine_read_bytes` are vLLM's own estimates (`--enable-mfu-metrics`).
+- **mfu / mbu:** vLLM's own FLOP and read-byte estimates (`--enable-mfu-metrics`) per GPU over
+  perf's window, divided by the GPU's peak from `config/gpus.toml`. Decode is memory-bound, so
+  MBU (15-37 % in the first sweep) matters more than MFU (< 1 %).
+- **agent_nivcsw:** involuntary context switches of the agent and its tools: the kernel took the
+  CPU away for another runnable task. Rising with N agents means CPU contention.
 - Column names follow perf_stack's `REQUESTS` schema (`perf/ingest/schema.py`) where they overlap.
 - The proxy sets `stream_options.include_usage` on streamed requests that lack it, so every
   response carries token counts; such records list it in `injected`. Pi sets it itself.
+
+### Collectors: what is measured, each on or off
+
+Set in `slurm/config.env`, or per job: `sbatch --export=NONE,HWPERF=1 ...`. The manifest's
+`collectors` records what was on. Off costs nothing; turn a collector off if it slows runs.
+
+| Switch | Default | Measures | Cost | Output |
+|---|---|---|---|---|
+| `PERF` | 1 | vLLM `/metrics` every 250 ms, GPU every 100 ms (perf_stack) | one small process; drains the engine at start and end | `perf/`, `perf.log` |
+| `PERF_GPU` | `nvml` | GPU sampler: `nvml`, `dcgm` (real SM/tensor/DRAM activity; needs DCGM bindings on the node), `synthetic` (tests) | DCGM profiling adds GPU overhead | in `perf/` |
+| `CPU_STATS` | 1 | the agent's CPU time incl. all its tool processes, peak RSS, context switches (`record/rusage.py`, host python) | a wrapper process, no sampling | `cpu-agent.json` |
+| `KV_METRICS` | 0 | vLLM `--kv-cache-metrics`: KV block lifetime, idle time before eviction, reuse gap (sampled) | vLLM work per block | in `perf/` |
+| `HWPERF` | 0 | LIKWID L3 + MEM counters on all the job's cores, 1 s steps; needs `sbatch --exclusive --constraint=hwperf` | counter reads every second; whole node | `likwid.txt` |
+
+Always on, at no run-time cost (computed by `analyze.py` from the logs): tokens, cache, timing,
+tool calls, time between requests, energy per solved task, MFU/MBU.
 
 ### perf_stack collectors (`PERF=1`, the default)
 

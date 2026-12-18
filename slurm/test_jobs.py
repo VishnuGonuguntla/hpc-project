@@ -106,6 +106,10 @@ def test_batch_runs_each_task_and_repeat_on_one_engine(tmp_path):
     assert batch["status"] == "ok" and batch["batch"] == "-c 2 -r 2 hello-edit" and batch["kv_cache_tokens"] == 203504
     assert len(agents) == 2 and all(m["serve_run"] == batch["run_id"] for m in agents)
     assert all((m["status"], m["passed"], m["requests"]) == ("ok", True, 2) for m in agents)
+    # CPU_STATS (on by default): the agent's rusage, incl. its tools; the switches are in the manifest
+    cpu = [json.loads(f.read_text()) for f in root.glob("results/*hello-edit*/cpu-agent.json")]
+    assert len(cpu) == 2 and all(c["exit_code"] == 0 and c["user_s"] > 0 for c in cpu)
+    assert "CPU_STATS=1 KV_METRICS=0 HWPERF=0" in batch["collectors"]
     # perf_stack ran next to the engine and saw exactly the agents' 4 model requests
     perf_log = next(root.glob("results/*batch*/perf.log")).read_text()
     assert batch["perf"] == "ok" and batch["perf_run"].startswith("perf/")

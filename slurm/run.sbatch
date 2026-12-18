@@ -13,7 +13,8 @@ unset SLURM_EXPORT_ENV
 # From the repo root, after slurm/setup.sh:
 #   sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch agent hello-edit   # TinyGPU
 #   sbatch -w blackultra1 slurm/run.sbatch smoke                         # Testcluster
-# Results in $WORK/void/results/<run_id>/; manifest.json: status ok | failed | timeout.
+# Results in $WORK/void/results/<run_id>/; manifest.json: status ok | failed | timeout (deadline)
+# | stopped (Ctrl-C, scancel).
 
 source "$SLURM_SUBMIT_DIR/slurm/lib.sh" || exit 1
 mode=${1:-agent}
@@ -36,5 +37,5 @@ case $mode in
          [ "$fails" = 0 ] && status=ok ;;
   serve) write_endpoint
          echo "serving; run agents with: srun --jobid=$SLURM_JOB_ID --overlap bash slurm/agent.sh <task>"
-         wait "$engine_pid" ;;  # ends at the deadline (status timeout) or if the engine dies (failed)
+         wait "$engine_pid" ;;  # until the deadline, Ctrl-C or scancel, or the engine dies (failed)
 esac

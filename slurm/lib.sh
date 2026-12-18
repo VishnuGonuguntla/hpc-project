@@ -63,7 +63,8 @@ begin() {  # begin <mode> <task>: results folder $out, scratch, keys; on exit or
   gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
   commit=$(git -C "$repo" describe --always --dirty 2>/dev/null)
   trap finish EXIT
-  trap 'status=timeout; echo "stop signal at $(date +%T), stopping"; exit' USR1 TERM
+  trap 'status=timeout; echo "deadline signal at $(date +%T), stopping"; exit' USR1
+  trap 'status=stopped; echo "stopped (Ctrl-C or scancel) at $(date +%T)"; exit' INT TERM
   # never on a command line: upstream_key engine <- proxy (agent.sh gets it from the serve job),
   # client_key proxy <- agent
   upstream_key=${upstream_key:-$(new_key)} client_key=$(new_key)
@@ -71,7 +72,7 @@ begin() {  # begin <mode> <task>: results folder $out, scratch, keys; on exit or
 
 finish() {  # manifest first, then stop: TERM, up to 30 s, KILL (a starting vLLM ignores TERM)
   trap - EXIT
-  trap '' USR1 TERM  # a late signal must not kill the cleanup
+  trap '' USR1 INT TERM  # a late signal must not kill the cleanup
   [ "$mode" = serve ] && rm -f "$endpoints/$SLURM_JOB_ID.env"
   cat > "$out/manifest.json" <<EOF
 {"run_id": "$run_id", "job": "$SLURM_JOB_ID", "node": "$(hostname)", "arch": "$arch", "gpu": "$gpu",

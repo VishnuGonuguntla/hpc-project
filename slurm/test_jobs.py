@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -67,3 +68,73 @@ def test_deadline_writes_manifest_and_stops_everything(tmp_path):
         for p in pids.read_text().split() if pids.exists() else []:
             if alive(int(p)):
                 os.kill(int(p), signal.SIGKILL)
+
+
+def fake_job_env(tmp_path, job_id, tool_s=0.3):
+    """$WORK with setup files, and PATH with the fake apptainer (fake engine and Pi, real proxy and checks)."""
+    root = tmp_path / "void"
+    for f in [f"images/{ARCH}/vllm-v0.26.0.sif", f"images/{ARCH}/node22.sif", f"images/{ARCH}/python3.12.sif",
+              "models/Qwen3-4B/REVISION", f"pydeps/{ARCH}/httpx2",
+              "agents/pi-1.4.0/node_modules/@earendil-works/pi-coding-agent/package.json"]:
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        (root / f).write_text("abc\n")
+    (tmp_path / "scratch").mkdir()
+    return root, os.environ | {"PATH": f"{REPO / 'slurm/fake'}:{os.environ['PATH']}", "WORK": str(tmp_path),
+                               "TMPDIR": str(tmp_path / "scratch"), "FAKE_PY": sys.executable,
+                               "FAKE_TOOL_S": str(tool_s), "SLURM_SUBMIT_DIR": str(REPO), "SLURM_JOB_ID": job_id}
+
+
+def manifests(root):
+    return {p.parent.name: json.loads(p.read_text()) for p in root.glob("results/*/manifest.json")}
+
+
+def no_leftovers(tmp_path):
+    assert list((tmp_path / "scratch").iterdir()) == []
+    assert list((tmp_path / "void/endpoints").iterdir()) == []
+    ps = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+    assert str(tmp_path) not in ps  # no fake engine, proxy or agent of this test still runs
+
+
+def test_batch_runs_each_task_and_repeat_on_one_engine(tmp_path):
+    root, env = fake_job_env(tmp_path, "43")
+    job = subprocess.run(["bash", str(REPO / "slurm/run.sbatch"), "agent", "-c", "2", "-r", "2", "hello-edit"],
+                         env=env, capture_output=True, text=True, timeout=120)
+    assert job.returncode == 0, job.stdout + job.stderr
+    runs = manifests(root)
+    (batch,) = [m for m in runs.values() if m["mode"] == "batch"]
+    agents = [m for m in runs.values() if m["mode"] == "agent"]
+    assert batch["status"] == "ok" and batch["batch"] == "-c 2 -r 2 hello-edit" and batch["kv_cache_tokens"] == 203504
+    assert len(agents) == 2 and all(m["serve_run"] == batch["run_id"] for m in agents)
+    assert all((m["status"], m["passed"], m["requests"]) == ("ok", True, 2) for m in agents)
+    no_leftovers(tmp_path)
+
+
+def test_batch_deadline_reaches_the_running_agents(tmp_path):
+    root, env = fake_job_env(tmp_path, "44", tool_s=60)
+    job = subprocess.Popen(["bash", str(REPO / "slurm/run.sbatch"), "agent", "-c", "2", "hello-edit", "hello-edit",
+                            "hello-edit"], env=env, stdout=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: len([m for m in root.glob("results/*/llm.jsonl") if m.read_text()]) == 2, timeout=60)
+        job.send_signal(signal.SIGUSR1)
+        job.wait(timeout=60)
+        runs = manifests(root).values()
+        assert sorted((m["mode"], m["status"]) for m in runs) == [("agent", "timeout")] * 2 + [("batch", "timeout")]
+        no_leftovers(tmp_path)
+    finally:
+        job.kill()
+
+
+def test_chat_in_a_serve_job(tmp_path):
+    root, env = fake_job_env(tmp_path, "45")
+    serve = subprocess.Popen(["bash", str(REPO / "slurm/run.sbatch"), "serve"], env=env, stdout=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: (root / "endpoints/45.env").exists(), timeout=60)
+        for args in (["--chat", "hello-edit"], ["--chat"]):
+            subprocess.run(["bash", str(REPO / "slurm/agent.sh"), *args], env=env, capture_output=True, timeout=60)
+        serve.terminate()
+        serve.wait(timeout=60)
+        runs = sorted((m["mode"], m["task"], m["status"], m["passed"]) for m in manifests(root).values())
+        assert runs == [("chat", "chat", "ok", None), ("chat", "hello-edit", "ok", True), ("serve", "serve", "stopped", None)]
+        no_leftovers(tmp_path)
+    finally:
+        serve.kill()

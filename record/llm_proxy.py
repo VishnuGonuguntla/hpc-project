@@ -5,8 +5,13 @@ Anthropic-style APIs both work:
     python llm_proxy.py --upstream http://127.0.0.1:11434 --port 8400 --log runs/<date>/<run>/llm.jsonl
 
 One line per request in the log: timings (t_start, t_first_byte, t_end), method, path, status,
-request headers (secrets removed) and body, and the raw response text. Nothing is interpreted
-here; tokens and turns are extracted later from the raw data.
+request headers (secrets removed) and body, the raw response text, and `chunks`: one
+[seconds since t_start, end offset in the response's UTF-8 bytes] per received chunk, so the
+arrival time of every streamed event (TTFT, ITL) can be computed later. Nothing else is
+interpreted here; tokens and turns are extracted later by analyze.py.
+
+One change to requests: a streamed JSON request without `stream_options.include_usage` gets it
+set to true, so the response carries token counts; the record then lists it in `injected`.
 
 If UPSTREAM_API_KEY is set, the client's credentials are replaced by `Authorization: Bearer <key>`,
 so only the proxy can reach a model server started with that key (vLLM --api-key). The key comes
@@ -44,6 +49,21 @@ def _body(raw: bytes):
         return raw.decode(errors="replace")
 
 
+def with_usage(raw: bytes) -> bytes | None:
+    """The request body with stream_options.include_usage = true, or None if unchanged."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("stream") is not True:
+        return None
+    opts = body.get("stream_options")
+    if isinstance(opts, dict) and opts.get("include_usage") is True:
+        return None
+    body["stream_options"] = (opts if isinstance(opts, dict) else {}) | {"include_usage": True}
+    return json.dumps(body).encode()
+
+
 def make_app(upstream: str, log_path: str, upstream_key: str | None = None,
              client_key: str | None = None) -> Starlette:
     client = httpx2.AsyncClient(base_url=upstream, timeout=None)  # generations can take minutes
@@ -61,6 +81,9 @@ def make_app(upstream: str, log_path: str, upstream_key: str | None = None,
         record = {"t_start": time.time(), "method": request.method, "path": request.url.path,
                   "query": request.url.query}
         raw = await request.body()
+        if request.url.path.endswith("/completions") and (changed := with_usage(raw)):
+            raw = changed  # the record keeps what the engine got
+            record["injected"] = ["stream_options.include_usage"]
         record["request_headers"] = {k: v for k, v in request.headers.items()
                                      if k not in SECRET_HEADERS | NOT_FORWARDED}
         record["request"] = _body(raw)
@@ -79,17 +102,20 @@ def make_app(upstream: str, log_path: str, upstream_key: str | None = None,
         record["status"] = resp.status_code
 
         async def stream():
-            chunks = []
+            chunks, marks, size = [], [], 0
             try:
                 async for chunk in resp.aiter_raw():
+                    now = time.time()
                     if not chunks:
-                        record["t_first_byte"] = time.time()
+                        record["t_first_byte"] = now
                     chunks.append(chunk)
+                    size += len(chunk)
+                    marks.append([round(now - record["t_start"], 6), size])
                     yield chunk
             except httpx2.HTTPError as e:
                 record["error"] = repr(e)
             finally:  # write first: a client that disconnects can cancel the aclose
-                write(record | {"t_end": time.time(),
+                write(record | {"t_end": time.time(), "chunks": marks,
                                 "response": b"".join(chunks).decode(errors="replace")})
                 await resp.aclose()
 

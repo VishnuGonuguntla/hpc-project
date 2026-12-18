@@ -50,9 +50,9 @@ box() {  # box <name> <apptainer exec args...>: container with its own /tmp and 
 }
 
 begin() {  # begin <mode> <task>: results folder $out, scratch, keys; on exit or stop signal: finish
-  mode=$1 task=$2 started=$(date +%s) status=failed internet=unknown pids=()
+  mode=$1 task=$2 started=$(date +%s) status=failed internet=unknown pids=() agents=()
   local who=$ENGINE
-  [ "$mode" = agent ] && who=${AGENT}_$ENGINE
+  case $mode in agent|chat) who=${AGENT}_$ENGINE ;; esac
   mkdir -p "$results"
   # XXXX: agent.sh runs started in the same second get their own folder
   out=$(mktemp -d "$results/$(date +%Y-%m-%d_%H%M%S)_${SLURM_JOB_ID}_${who}_${MODEL_NAME}_${task}_XXXX")
@@ -73,7 +73,13 @@ begin() {  # begin <mode> <task>: results folder $out, scratch, keys; on exit or
 finish() {  # manifest first, then stop: TERM, up to 30 s, KILL (a starting vLLM ignores TERM)
   trap - EXIT
   trap '' USR1 INT TERM  # a late signal must not kill the cleanup
-  [ "$mode" = serve ] && rm -f "$endpoints/$SLURM_JOB_ID.env"
+  case $mode in serve|batch) rm -f "$endpoints/$SLURM_JOB_ID.env" ;; esac
+  local elog=$out/engine.log  # agent.sh runs: the serve run's log
+  [ -n "${serve_run:-}" ] && elog=$results/$serve_run/engine.log
+  # vLLM: "GPU KV cache size: 203,504 tokens", "Maximum concurrency for 32,768 tokens per request: 6.21x"
+  local kv_tokens kv_conc
+  kv_tokens=$(sed -n 's/.*GPU KV cache size: \([0-9,]*\) tokens.*/\1/p' "$elog" 2>/dev/null | tail -1 | tr -d ,)
+  kv_conc=$(sed -n 's/.*Maximum concurrency for .*: \([0-9.]*\)x.*/\1/p' "$elog" 2>/dev/null | tail -1)
   cat > "$out/manifest.json" <<EOF
 {"run_id": "$run_id", "job": "$SLURM_JOB_ID", "node": "$(hostname)", "arch": "$arch", "gpu": "$gpu",
  "mode": "$mode", "task": "$task", "status": "$status", "passed": ${passed:-null},
@@ -81,12 +87,17 @@ finish() {  # manifest first, then stop: TERM, up to 30 s, KILL (a starting vLLM
  "requests": $(cat "$out/llm.jsonl" 2>/dev/null | wc -l | tr -d ' '),
  "agent": "$AGENT", "agent_version": "$AGENT_VERSION", "engine": "$ENGINE", "engine_tag": "$ENGINE_TAG",
  "engine_args": "$ENGINE_ARGS", "model": "$MODEL", "model_revision": "$(cat "$model_dir/REVISION")",
- "max_len": $MAX_LEN, "internet": "$internet", "serve_run": "${serve_run:-}", "commit": "$commit",
+ "batch": "${batch:-}", "max_len": $MAX_LEN, "kv_cache_tokens": ${kv_tokens:-null}, "kv_max_concurrency": ${kv_conc:-null},
+ "internet": "$internet", "serve_run": "${serve_run:-}", "commit": "$commit",
  "started": $started, "ended": $(date +%s), "job_end_time": "${SLURM_JOB_END_TIME:-}"}
 EOF
+  # agent.sh runs of a batch stop themselves and write their own manifest: pass on the deadline
+  local sig=TERM
+  [ "$status" = timeout ] && sig=USR1
+  for p in "${agents[@]}"; do kill -"$sig" "$p" 2>/dev/null; done
   for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
-  for _ in $(seq 30); do kill -0 "${pids[@]}" 2>/dev/null || break; sleep 1; done
-  for p in "${pids[@]}"; do kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
+  for _ in $(seq 45); do kill -0 "${pids[@]}" "${agents[@]}" 2>/dev/null || break; sleep 1; done
+  for p in "${pids[@]}" "${agents[@]}"; do kill -KILL "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
   rm -rf "$scratch"
   cat "$out/manifest.json"
 }
@@ -147,42 +158,71 @@ probe_internet() {  # recorded, not blocked: the nodes allow no user network nam
   echo "internet from the agent container: $internet"
 }
 
-solve() {  # solve <task>: proxy, agent, check; status ok if the agent finished
+solve() {  # solve <task>: proxy, agent, check (if the task has one); status ok if the agent finished
   start_proxy
   wait_for proxy "$proxy_pid" proxy_up
   probe_internet
   run_agent "$1"
   [ "$agent_rc" = 0 ] && status=ok
-  run_check "$1"
+  [ -e "$repo/tasks/$1/check.py" ] && run_check "$1"
 }
 
 run_agent() {  # run_agent <task>: agent edits a copy of tasks/<task>/files in $out/sandbox; sets agent_rc
   # in: proxy URL + $client_key + $MODEL_NAME, slurm/agent.md added to the system prompt
   # out: $out/agent.jsonl (events), agent.stderr.log, session/
+  # mode chat: the agent's own UI on this terminal, no prompt; the task (if any) only fills the sandbox
   local task_dir=$repo/tasks/$1 cfg=$scratch/agent-config  # cfg holds the client key: not in $out
-  local url=http://127.0.0.1:$proxy_port/v1
+  local url=http://127.0.0.1:$proxy_port/v1 cmd headless
   echo "===== $AGENT $AGENT_VERSION on task $1"
   mkdir -p "$out/sandbox" "$out/session" "$cfg"
-  cp -r "$task_dir/files/." "$out/sandbox/"
+  [ -d "$task_dir/files" ] && cp -r "$task_dir/files/." "$out/sandbox/"
   local mounts=(--bind "$out/sandbox:/sandbox" --bind "$out/session:/session" --bind "$cfg:/agent-config"
                 --bind "$agent_dir:/opt/agent:ro" --bind "$repo/slurm/agent.md:/void/agent.md:ro" --pwd /sandbox)
-  case $AGENT in
+  case $AGENT in  # cmd: the agent; headless: what turns it into one task without a UI
     pi)
       cat > "$cfg/models.json" <<EOF
 {"providers": {"void": {"api": "openai-completions", "baseUrl": "$url", "apiKey": "$client_key",
   "models": [{"id": "$MODEL_NAME", "contextWindow": $MAX_LEN, "reasoning": true}]}}}
 EOF
-      APPTAINERENV_PI_CODING_AGENT_DIR=/agent-config box agent "${mounts[@]}" "$agent_sif" \
-        /opt/agent/node_modules/.bin/pi --provider void --model "$MODEL_NAME" \
-        --no-context-files --append-system-prompt /void/agent.md --session-dir /session \
-        --mode json "$(cat "$task_dir/prompt.md")" > "$out/agent.jsonl" 2> "$out/agent.stderr.log" & ;;
+      local -x APPTAINERENV_PI_CODING_AGENT_DIR=/agent-config
+      cmd=(/opt/agent/node_modules/.bin/pi --provider void --model "$MODEL_NAME"
+           --no-context-files --append-system-prompt /void/agent.md --session-dir /session)
+      headless=(--mode json) ;;
   esac
-  pids+=($!)
-  wait $!
-  agent_rc=$?
+  if [ "$mode" = chat ]; then
+    box agent "${mounts[@]}" "$agent_sif" "${cmd[@]}"
+    agent_rc=$?
+  else
+    box agent "${mounts[@]}" "$agent_sif" "${cmd[@]}" "${headless[@]}" "$(cat "$task_dir/prompt.md")" \
+      > "$out/agent.jsonl" 2> "$out/agent.stderr.log" &
+    pids+=($!)
+    wait $!
+    agent_rc=$?
+  fi
   echo "$AGENT exit code $agent_rc, $(cat "$out/llm.jsonl" 2>/dev/null | wc -l | tr -d ' ') model requests"
-  [ "$agent_rc" = 0 ] || tail -20 "$out/agent.stderr.log"
+  [ "$agent_rc" = 0 ] || tail -20 "$out/agent.stderr.log" 2>/dev/null  # chat: stderr went to the terminal
 }
+
+run_batch() {  # run_batch <concurrency> <repeats> <task...>: agent.sh for each task and repeat, N at once
+  local n=$1 reps=$2 r t i=0; shift 2
+  write_endpoint
+  mkdir -p "$out/agents"
+  echo "===== batch: $* x $reps, $n at once; agent logs in $out/agents/"
+  for r in $(seq "$reps"); do
+    for t in "$@"; do
+      while [ "$(running)" -ge "$n" ]; do engine_alive; sleep 2 & wait $!; done
+      i=$((i + 1))
+      echo "$(date +%T) start $i: $t (repeat $r)"
+      bash "$repo/slurm/agent.sh" "$t" > "$out/agents/$(printf %03d $i)_$t.log" 2>&1 &
+      agents+=($!)
+    done
+  done
+  while [ "$(running)" -gt 0 ]; do engine_alive; sleep 2 & wait $!; done
+  echo "$(date +%T) all $i agent runs done"
+  status=ok
+}
+running() { local p c=0; for p in "${agents[@]}"; do kill -0 "$p" 2>/dev/null && c=$((c + 1)); done; echo $c; }
+engine_alive() { kill -0 "$engine_pid" 2>/dev/null || { echo "engine died, see $out/engine.log"; exit 1; }; }
 
 run_check() {  # run_check <task>: tasks/<task>/check.py on the sandbox; sets passed
   echo "===== check"

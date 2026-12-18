@@ -77,6 +77,7 @@ agent-specific code is only in `run_agent`. To add SGLang or Codex, add a case t
 ```bash
 sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch smoke
 sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch agent hello-edit
+sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch agent -c 4 -r 3 hello-edit other-task   # batch
 sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch serve
 ```
 
@@ -86,6 +87,7 @@ On the Testcluster, use `-w <node>` instead of `-p/--gres`. Submit from the repo
 |---|---|---|---|---|
 | `smoke` | engine + proxy | 7 checks: the model answers, streaming works, both keys are enforced, `llm.jsonl` is complete, no key in the log, no Slurm in the agent image | after the checks (~3 min) | a new node, image or model |
 | `agent <task>` | engine + proxy + agent | Pi solves `tasks/<task>`, then `check.py` decides `passed` | after the check (~3-4 min) | one task per job |
+| `agent [-c N] [-r R] <task>...` | engine, then `agent.sh` per task and repeat | each task R times (`-r`), N agents at once (`-c`); each run has its own proxy and folder, linked by `serve_run`; logs in `<batch run>/agents/` | when all are done, or the deadline (passed on to the agents: status `timeout`) | benchmarks: pass@k, load from N agents |
 | `serve` | engine only | writes `$WORK/void/endpoints/<jobid>.env`, then waits | at the deadline, `scancel` or Ctrl-C | many tasks on one engine start |
 
 ### Agents in a running serve job
@@ -97,8 +99,13 @@ once, and each takes about 20-30 s because the engine is already up.
 # from the frontend, into a batch serve job:
 until [ -e $WORK/void/endpoints/<jobid>.env ]; do sleep 10; done
 srun --jobid=<jobid> --overlap bash slurm/agent.sh hello-edit
+srun --jobid=<jobid> --overlap --pty bash slurm/agent.sh --chat [hello-edit]   # the agent's chat UI
 scancel <jobid>
 ```
+
+`--chat` runs the agent's own UI on your terminal, with the same proxy, `llm.jsonl` and results
+folder (mode `chat`). The sandbox starts empty, or with `tasks/<task>/files`; that task's check
+runs when you leave the chat.
 
 ## 4. Interactive
 
@@ -108,6 +115,7 @@ cd ~/hpc-project
 bash slurm/run.sbatch serve > slurm/serve-$SLURM_JOB_ID.out 2>&1 &
 until [ -e $WORK/void/endpoints/$SLURM_JOB_ID.env ]; do sleep 10; done
 bash slurm/agent.sh hello-edit                       # repeat as often as you like
+bash slurm/agent.sh --chat hello-edit                # or chat with the agent yourself
 pkill -TERM -f "run.sbatch serve"                    # status: stopped
 exit
 ```
@@ -122,8 +130,9 @@ Every run (smoke, agent, serve, each `agent.sh` call) gets its own folder:
 $WORK/void/results/<date>_<time>_<jobid>_[<agent>_]<engine>_<model>_<task>_<rand>/
   manifest.json      flat: run_id, job, node, arch, gpu, mode, task, status, passed, agent_exit,
                      failed_checks, requests, agent(+version), engine(+tag, args), model(+revision),
-                     max_len, internet, serve_run, commit, started, ended
-  llm.jsonl          one line per model request: timings, request, raw response
+                     max_len, kv_cache_tokens, kv_max_concurrency (from engine.log), internet,
+                     serve_run, commit, started, ended
+  llm.jsonl          one line per model request: timings, request, raw response, chunk arrival times
   agent.jsonl        the agent's events and tool calls
   engine.log, proxy.log, agent.stderr.log, check.txt, checks.txt (smoke), sandbox/, session/
 ```
@@ -142,6 +151,28 @@ $WORK/void/results/<date>_<time>_<jobid>_[<agent>_]<engine>_<model>_<task>_<rand
 select run_id, mode, task, status, passed, requests, model from read_json('results/*/manifest.json');
 select filename, count(*) from read_json('results/*/llm.jsonl', filename=true) group by all;
 ```
+
+### Metrics: `record/analyze.py`
+
+```bash
+uv run python record/analyze.py results/    # -> results/requests.parquet, results/runs.parquet
+```
+
+| Table | One row per | Columns (besides run_id) |
+|---|---|---|
+| `requests.parquet` | model request | t_send/first_token/last_token/end, ttft_s, e2e_s, tpot_mean_s, itl_s (list), prompt_tokens, output_tokens, cached_tokens, reuse_possible_tokens, finish_reason, tool_calls, messages, success, http_status |
+| `runs.parquet` | run | the manifest, plus requests, token sums, cache_hit, reuse_possible, context_max, tool_calls, finish_length, wall_s, model_s (a request in flight), outside_model_s (tools, agent, human), TTFT p50/p95, ITL p50/p99 |
+
+- **TTFT and ITL** come from the arrival time of every streamed event (the proxy's `chunks`).
+  Runs from before 2026-12-18 have no `chunks`, so these columns are empty for them.
+- **cached_tokens** (realized reuse): prompt tokens vLLM took from its prefix cache. Needs
+  `--enable-prompt-tokens-details` (in `ENGINE_ARGS`).
+- **reuse_possible_tokens** (possible reuse): estimated prompt tokens shared with an earlier
+  request of the run. The gap to `cached_tokens` is reuse the engine missed (eviction, or the
+  agent changed the start of its prompt).
+- Column names follow perf_stack's `REQUESTS` schema (`perf/ingest/schema.py`) where they overlap.
+- The proxy sets `stream_options.include_usage` on streamed requests that lack it, so every
+  response carries token counts; such records list it in `injected`. Pi sets it itself.
 
 ## 6. Isolation and keys
 
@@ -163,7 +194,9 @@ select filename, count(*) from read_json('results/*/llm.jsonl', filename=true) g
 | `slurm/setup.sh` | the downloads (frontend) |
 | `slurm/lib.sh` | all steps of a run |
 | `slurm/run.sbatch` | the job: `smoke` / `agent <task>` / `serve` |
-| `slurm/agent.sh` | an agent in a running serve job |
+| `slurm/agent.sh` | an agent in a running serve job (a task, or `--chat`) |
+| `record/analyze.py` | `requests.parquet`, `runs.parquet` from the results folders |
+| `slurm/fake/` | fake apptainer, engine and agent for `slurm/test_jobs.py` |
 | `slurm/agent.md` | the system prompt we add for the agent |
 | `record/llm_proxy.py` | the logging proxy |
 | `tasks/<name>/` | `prompt.md`, `files/`, `check.py` |

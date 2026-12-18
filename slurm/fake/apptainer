@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+# Used by slurm/test_jobs.py: a fake engine (engine.py) and agent (pi.py), the real proxy and checks.
+"""Fake apptainer: maps --bind paths, sets APPTAINERENV_*, runs fakes for vllm and pi, real python for the rest."""
+import os, sys
+FAKE = os.path.dirname(os.path.abspath(__file__))
+PY = os.environ["FAKE_PY"]
+args = sys.argv[2:]  # after "exec"
+binds, env, cwd = {}, {}, None
+while args and args[0].startswith("--"):
+    a = args.pop(0)
+    if a in ("--bind", "--workdir", "--home", "--pwd"):
+        v = args.pop(0)
+        if a == "--bind":
+            src, dst = v.split(":")[:2]; binds[dst] = src
+        if a == "--pwd": cwd = v
+args.pop(0)  # image
+def m(s):
+    for dst in sorted(binds, key=len, reverse=True):
+        if s == dst or s.startswith(dst + "/"): return binds[dst] + s[len(dst):]
+    return s
+for k, v in os.environ.items():
+    if k.startswith("APPTAINERENV_"): env[k[13:]] = m(v)
+env |= {"PATH": os.environ["PATH"], "FAKE_PY": PY, "FAKE_TOOL_S": os.environ.get("FAKE_TOOL_S", "0.3")}
+cmd = [m(a) for a in args]
+if cmd[:2] == ["vllm", "serve"]:
+    cmd = [PY, f"{FAKE}/engine.py"] + cmd[2:]
+elif cmd[0].endswith("/.bin/pi"):
+    cmd = [PY, f"{FAKE}/pi.py"] + cmd[1:]
+elif cmd[0] == "python3":
+    cmd[0] = PY
+    if "PYTHONPATH" in env: del env["PYTHONPATH"]  # the uv venv has the deps
+elif cmd[0] == "curl":
+    print("000"); sys.exit(0)
+elif cmd[0] == "nvidia-smi":
+    print("FakeGPU, 1 MiB, 0"); sys.exit(0)
+os.chdir(m(cwd) if cwd else os.getcwd())
+os.execvpe(cmd[0], cmd, env)

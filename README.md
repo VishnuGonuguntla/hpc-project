@@ -21,7 +21,10 @@ Engine, agent, model and versions are set in `slurm/config.env`. Everything goes
 sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch agent hello-edit   # agent solves tasks/hello-edit
 sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch smoke              # check engine + proxy only
 sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch serve              # engine only, until the deadline
+sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch agent -c 4 -r 3 t1 t2   # each task 3x, 4 agents at once
 srun --jobid=<jobid> --overlap bash slurm/agent.sh hello-edit        # agent in a running serve job
+srun --jobid=<jobid> --overlap --pty bash slurm/agent.sh --chat      # chat with the agent yourself
+uv run python record/analyze.py results/                             # requests.parquet, runs.parquet
 ```
 
 On the Testcluster, use `-w <node>` instead of `-p/--gres`. Every run gets its own folder in

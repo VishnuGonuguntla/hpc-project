@@ -1,0 +1,24 @@
+"""Fake vLLM for slurm/test_jobs.py: /health, /v1/models, streamed chat with usage, needs VLLM_API_KEY."""
+import json, os, sys, asyncio, uvicorn
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, StreamingResponse
+from starlette.routing import Route
+a = sys.argv; port = int(a[a.index("--port") + 1]); name = a[a.index("--served-model-name") + 1]
+KEY = os.environ["VLLM_API_KEY"]
+print("INFO GPU KV cache size: 203,504 tokens"); print("INFO Maximum concurrency for 32,768 tokens per request: 6.21x", flush=True)
+def ok(r): return r.headers.get("authorization") == f"Bearer {KEY}"
+async def health(r): return JSONResponse({})
+async def models(r): return JSONResponse({"data": [{"id": name}]} if ok(r) else {"e": 1}, status_code=200 if ok(r) else 401)
+async def chat(r):
+    if not ok(r): return JSONResponse({}, status_code=401)
+    body = await r.json(); n = len(json.dumps(body)) // 4
+    async def gen():
+        for w in ["Hel", "lo", " there"]:
+            yield f"data: {json.dumps({'choices': [{'delta': {'content': w}, 'finish_reason': None}]})}\n\n"; await asyncio.sleep(0.05)
+        yield f"data: {json.dumps({'choices': [{'delta': {}, 'finish_reason': 'stop'}]})}\n\n"
+        if (body.get('stream_options') or {}).get('include_usage'):
+            yield f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': n, 'completion_tokens': 3, 'prompt_tokens_details': {'cached_tokens': n // 2}}})}\n\n"
+        yield "data: [DONE]\n\n"
+    return StreamingResponse(gen(), media_type="text/event-stream")
+uvicorn.run(Starlette(routes=[Route("/health", health), Route("/v1/models", models),
+    Route("/v1/chat/completions", chat, methods=["POST"])]), host="127.0.0.1", port=port, log_level="warning")

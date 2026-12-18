@@ -95,8 +95,14 @@ def test_proxy_streams_unbuffered_and_records(proxy):
     assert arrivals[0] < total - 2 * CHUNK_PAUSE + 0.15  # first chunk did not wait for the rest
 
     (record,) = read_jsonl(log)
-    assert record["request"] == body and record["status"] == 200
+    # streamed without include_usage: the proxy asks for token counts and says so
+    assert record["request"] == body | {"stream_options": {"include_usage": True}} and record["status"] == 200
+    assert record["injected"] == ["stream_options.include_usage"]
     assert record["response"] == expected.decode()
+    # one [time, end offset] per chunk, so every event's arrival time is known
+    assert [end for _, end in record["chunks"]] == [len(expected) * (i + 1) // 3 for i in range(3)]
+    gaps = [b[0] - a[0] for a, b in zip(record["chunks"], record["chunks"][1:])]
+    assert all(g >= CHUNK_PAUSE - 0.05 for g in gaps)
     assert record["t_start"] <= record["t_first_byte"] < record["t_end"]
     assert record["t_end"] - record["t_first_byte"] >= 2 * CHUNK_PAUSE - 0.05
     assert "secret-123" not in log.read_text()
@@ -119,6 +125,15 @@ def test_proxy_refuses_wrong_client_key(proxy):
     assert log.read_text() == ""  # refused calls are not model requests
     resp = httpx2.post(f"{url}/v1/chat/completions", json={}, headers={"Authorization": "Bearer client-1"})
     assert "auth_ok=True" in resp.text and len(read_jsonl(log)) == 1
+
+
+def test_proxy_keeps_requests_that_ask_for_usage(proxy):
+    url, log = proxy
+    for body in ({"stream": True, "stream_options": {"include_usage": True}}, {"stream": False}, {}):
+        httpx2.post(f"{url}/v1/chat/completions", json=body)
+    assert [r["request"] for r in read_jsonl(log)] == [
+        {"stream": True, "stream_options": {"include_usage": True}}, {"stream": False}, {}]
+    assert not any("injected" in r for r in read_jsonl(log))
 
 
 def test_proxy_reports_unreachable_upstream(tmp_path):

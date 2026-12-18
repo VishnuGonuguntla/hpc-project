@@ -107,3 +107,18 @@ def test_property_any_monotone_pair_gives_valid_deltas(base, growth):
     assert all(v >= 0 for v in w.per_bucket.values())
     assert sum(w.per_bucket.values()) == pytest.approx(w.n)
     assert w.n == pytest.approx(sum(growth))
+
+
+def test_littles_law_uses_the_requests_span_not_the_whole_window():
+    """Agent traffic: 2 requests in flight for 10 s inside a 30 s measure window (job 1922944)."""
+    import pandas as pd
+    from perf.analysis.derive import Derived, littles_law
+    requests = pd.DataFrame({"success": [True, True], "t_send_unix": [100.0, 100.0],
+                             "t_last_token_unix": [110.0, 110.0], "e2e_s": [10.0, 10.0]})
+    t = [float(x) for x in range(90, 121)]  # one scrape per second over the window 90..120
+    server = pd.DataFrame({"t_unix": t, "num_requests_running": [2.0 if 100 <= x <= 110 else 0.0 for x in t],
+                           "num_requests_waiting": 0.0})
+    d = Derived()
+    littles_law(requests, server, (90.0, 120.0), d, server_mean_e2e_s=10.0)
+    assert d.values["concurrency_server_inflight"] == 2.0
+    assert d.values["littles_law_residual"] == 0.0

@@ -114,3 +114,28 @@ def test_shared_prefix_across_agents_rewrites_and_loops(tmp_path):
     assert chat_messages({"messages": [sys_msg]})[0] == {"role": "system", "content": "You are an agent."}
     rb = runs.set_index("run_id").loc["b"]
     assert rb["history_rewrites"] == 1 and rb["repeated_tool_calls"] == 2
+
+
+def test_perf_tables_join(tmp_path):
+    """An engine run with perf_stack tables: per-request engine state, energy per run, engine summary."""
+    import pandas as pd
+    eng, agent = tmp_path / "batch", tmp_path / "agent"
+    p = eng / "perf/d/r"
+    p.mkdir(parents=True)
+    agent.mkdir()
+    (p / "summary.json").write_text(json.dumps({"metrics": {"energy_j": 300.0, "littles_law_residual": 0.01}}))
+    rows = [(t, m, v) for t, kv, run, hits in [(10, 0.0, 0, 0), (12, 0.2, 1, 50), (14, 0.5, 2, 90)]
+            for m, v in [("vllm:kv_cache_usage_perc", kv), ("vllm:num_requests_running", run),
+                         ("vllm:prefix_cache_hits_total", hits), ("vllm:prefix_cache_queries_total", 2 * hits)]]
+    pd.DataFrame(rows, columns=["t_unix", "metric", "value"]).to_parquet(p / "server_samples.parquet")
+    pd.DataFrame({"t_unix": [10.0, 20.0], "energy_mj": [0.0, 1_000_000.0]}).to_parquet(p / "gpu_samples.parquet")
+    (eng / "manifest.json").write_text(json.dumps({"run_id": "batch", "mode": "batch", "perf_run": "perf/d/r"}))
+    (agent / "manifest.json").write_text(json.dumps({"run_id": "agent", "serve_run": "batch"}))
+    rec = lambda t: {"t_start": t, "t_end": t + 2, "status": 200, "method": "POST", "request": {}, "response": ""}
+    (agent / "llm.jsonl").write_text(lines(rec(11.0), rec(13.0)))
+    requests, runs = analyze(tmp_path, lambda m, v: None)
+    assert list(requests["kv_usage_at_send"]) == [0.0, 0.2] and list(requests["running_at_send"]) == [0, 1]
+    r = runs.set_index("run_id")
+    assert r.loc["agent", "gpu_energy_j"] == pytest.approx(400.0)  # 11 s .. 15 s of 100 J/s
+    assert r.loc["batch", "perf_energy_j"] == 300.0 and r.loc["batch", "kv_usage_max"] == 0.5
+    assert r.loc["batch", "engine_prefix_hit"] == pytest.approx(0.5) and r.loc["batch", "running_max"] == 2

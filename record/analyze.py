@@ -19,6 +19,13 @@ Cache columns per request:
   kept_prev_tokens      tokens kept from the previous prompt of the same run; history_rewrite is
                         true when the agent or the chat template changed earlier context (e.g.
                         Qwen3 drops old reasoning at a new user message), so the cache misses after it
+
+Engine and GPU columns come from perf_stack's tables (<engine run>/<perf_run>/, see docs/pipeline.md):
+  requests: kv_usage_at_send, running_at_send, waiting_at_send   (engine state when the request left)
+  every run with requests: gpu_energy_j over its requests' span (a shared GPU: overlapping agent
+                        runs each count all of it)
+  engine runs (agent, batch, serve): perf_* from perf's summary.json; kv_usage_max, running_max,
+                        waiting_max, preemptions, engine_prefix_hit, engine_flops, engine_read_bytes
 """
 import argparse
 import json
@@ -224,9 +231,72 @@ def run_row(manifest, req):
     return row
 
 
+PERF_SUMMARY = ("energy_j", "power_w_mean_per_gpu", "util_gpu_pct_mean", "sm_clock_mhz_mean", "clock_droop",
+                "throttled_sample_fraction", "joules_per_mtok", "tokens_per_s_per_tbps", "littles_law_residual",
+                "server_request_queue_time_seconds_mean", "server_request_prefill_time_seconds_mean",
+                "server_request_decode_time_seconds_mean")
+GAUGES = {"vllm:kv_cache_usage_perc": "kv_usage", "vllm:num_requests_running": "running",
+          "vllm:num_requests_waiting": "waiting"}
+COUNTERS = {"vllm:num_preemptions_total": "preemptions", "vllm:prefix_cache_hits_total": "prefix_hits",
+            "vllm:prefix_cache_queries_total": "prefix_queries", "vllm:estimated_flops_per_gpu_total": "flops",
+            "vllm:estimated_read_bytes_per_gpu_total": "read_bytes"}
+
+
+def perf_tables(run_dir, manifest):
+    """perf_stack's run of an engine run: {summary, server (one row per scrape), energy}, or None."""
+    p = run_dir / manifest["perf_run"] if manifest.get("perf_run") else None
+    if p is None or not (p / "summary.json").exists():
+        return None
+    s = pd.read_parquet(p / "server_samples.parquet", columns=["t_unix", "metric", "value"])
+    s = s[s["metric"].isin(list(GAUGES) + list(COUNTERS))].astype({"t_unix": float})  # merge_asof key
+    server = (s.pivot_table(index="t_unix", columns="metric", values="value", aggfunc="sum")
+              .rename(columns=GAUGES | COUNTERS).reset_index().sort_values("t_unix"))
+    # shortcut: energy summed over all GPUs of the job by sample time; fine for one GPU, align per GPU for TP
+    energy = (pd.read_parquet(p / "gpu_samples.parquet", columns=["t_unix", "energy_mj"])
+              .groupby("t_unix")["energy_mj"].sum().reset_index().dropna())
+    return {"summary": json.loads((p / "summary.json").read_text()).get("metrics", {}),
+            "server": server, "energy": energy}
+
+
+def add_server_state(requests, perf):
+    """Engine gauges at the moment each request was sent (the last scrape before it)."""
+    parts = []
+    for engine_run, group in requests.groupby("engine_run", sort=False):
+        server = perf.get(engine_run, {}).get("server") if perf.get(engine_run) else None
+        cols = [c for c in ("kv_usage", "running", "waiting") if server is not None and c in server]
+        if not cols:
+            parts.append(group)
+            continue
+        state = server[["t_unix", *cols]].rename(columns={c: f"{c}_at_send" for c in cols})
+        merged = pd.merge_asof(group.sort_values("t_send_unix"), state, left_on="t_send_unix",
+                               right_on="t_unix", direction="backward").drop(columns="t_unix")
+        parts.append(merged.set_axis(group.sort_values("t_send_unix").index))
+    return pd.concat(parts).sort_index()
+
+
+def perf_columns(row, req, perf):
+    """GPU energy over the run's requests; for an engine run also perf's summary and engine maxima."""
+    engine = perf.get(req["engine_run"].iloc[0]) if not req.empty else None
+    if engine is not None and len(engine["energy"]) > 1:
+        e = engine["energy"]
+        at = lambda t: np.interp(t, e["t_unix"], e["energy_mj"]) / 1000
+        row["gpu_energy_j"] = at(req["t_end_unix"].max()) - at(req["t_send_unix"].min())
+    own = perf.get(row.get("run_id"))
+    if own is None:
+        return row
+    row.update({f"perf_{k}": own["summary"].get(k) for k in PERF_SUMMARY})
+    srv = own["server"]
+    delta = lambda c: srv[c].max() - srv[c].min() if c in srv else None
+    hits, queries = delta("prefix_hits"), delta("prefix_queries")
+    row.update({f"{c}_max": srv[c].max() if c in srv else None for c in ("kv_usage", "running", "waiting")})
+    row.update({"preemptions": delta("preemptions"), "engine_prefix_hit": hits / queries if queries else None,
+                "engine_flops": delta("flops"), "engine_read_bytes": delta("read_bytes")})
+    return row
+
+
 def analyze(root, tokenizer=hf_tokenizer):
     """tokenizer(model, revision) -> encode(request) -> token ids, or None (see hf_tokenizer)."""
-    req_frames, manifests, encoders = [], [], {}
+    req_frames, manifests, encoders, perf = [], [], {}, {}
     for run in sorted(p for p in Path(root).iterdir() if p.is_dir()):
         mpath, lpath = run / "manifest.json", run / "llm.jsonl"
         if not mpath.exists() and not lpath.exists():
@@ -240,11 +310,14 @@ def analyze(root, tokenizer=hf_tokenizer):
         req_frames.append(pd.DataFrame(request_rows(run_id, manifest.get("serve_run") or run_id, records,
                                                     encoders.get(key))))
         manifests.append(manifest)
+        perf[run_id] = perf_tables(run, manifest)
     requests = pd.concat(req_frames, ignore_index=True) if any(len(f) for f in req_frames) else pd.DataFrame()
     if not requests.empty:
-        requests = add_shared_prefix(requests)
-    runs = [run_row(m, requests[requests["run_id"] == m.get("run_id")] if not requests.empty else requests)
-            for m in manifests]
+        requests = add_server_state(add_shared_prefix(requests), perf)
+    runs = []
+    for m in manifests:
+        req = requests[requests["run_id"] == m.get("run_id")] if not requests.empty else requests
+        runs.append(perf_columns(run_row(m, req), req, perf))
     return requests, pd.DataFrame(runs)
 
 

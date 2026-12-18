@@ -149,12 +149,16 @@ def littles_law(requests: pd.DataFrame, server_wide: pd.DataFrame,
         d.skip("littles_law_residual", "no server scheduler gauges were collected")
         return
 
+    # The gauge is averaged over the same span the rate is taken over: an agent's requests come
+    # in bursts inside a longer measure window (job 1922944: 8.5 s of requests in a 29.6 s window
+    # gave a 71 % residual although both sides agreed over one window).
     w = server_wide
+    m0, m1 = float(ok.t_send_unix.min()), float(ok.t_last_token_unix.max())
     if measure_window is not None:
-        m0, m1 = measure_window
-        w = w[(w.t_unix >= m0) & (w.t_unix <= m1)]
+        m0, m1 = max(m0, measure_window[0]), min(m1, measure_window[1])
+    w = w[(w.t_unix >= m0) & (w.t_unix <= m1)]
     if w.empty:
-        d.skip("littles_law_residual", "no server samples inside the measure window")
+        d.skip("littles_law_residual", "no server samples inside the requests' span")
         return
 
     running = w.num_requests_running.fillna(0)

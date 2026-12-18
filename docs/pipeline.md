@@ -185,8 +185,8 @@ uv run --extra analysis python record/analyze.py results/   # -> results/request
 
 | Table | One row per | Columns (besides run_id) |
 |---|---|---|
-| `requests.parquet` | model request | t_send/first_token/last_token/end, ttft_s, e2e_s, tpot_mean_s, itl_s (list), prompt_tokens, output_tokens, cached_tokens, template_tokens, shared_prefix_tokens, kept_prev_tokens, history_rewrite, finish_reason, tool_calls, tool_call_list, repeated_tool_calls, messages, success, http_status, engine_run |
-| `runs.parquet` | run | the manifest, plus requests, token sums, cache_hit, shared_prefix, history_rewrites, repeated_tool_calls, token_check_failed, context_max, tool_calls, finish_length, wall_s, model_s (a request in flight), outside_model_s (tools, agent, human), TTFT p50/p95, ITL p50/p99 |
+| `requests.parquet` | model request | t_send/first_token/last_token/end, ttft_s, e2e_s, tpot_mean_s, itl_s (list), prompt_tokens, output_tokens, cached_tokens, template_tokens, shared_prefix_tokens, kept_prev_tokens, history_rewrite, finish_reason, tool_calls, tool_call_list, repeated_tool_calls, messages, success, http_status, engine_run; from perf_stack: kv_usage_at_send, running_at_send, waiting_at_send |
+| `runs.parquet` | run | the manifest, plus requests, token sums, cache_hit, shared_prefix, history_rewrites, repeated_tool_calls, token_check_failed, context_max, tool_calls, finish_length, wall_s, model_s (a request in flight), outside_model_s (tools, agent, human), TTFT p50/p95, ITL p50/p99; from perf_stack: gpu_energy_j (over the run's requests); engine runs also perf_* (perf's summary.json: energy_j, power, GPU util, clock droop, J/Mtok, queue/prefill/decode means, Little's law), kv_usage_max, running_max, waiting_max, preemptions, engine_prefix_hit, engine_flops, engine_read_bytes |
 
 - **TTFT and ITL** come from the arrival time of every streamed event (the proxy's `chunks`).
   Runs from before 2026-12-18 14:00 have no `chunks`, so these columns are empty for them.
@@ -207,6 +207,10 @@ uv run --extra analysis python record/analyze.py results/   # -> results/request
   message (job 1922646: cached 1584 of 1917 tokens right after the user typed).
 - **repeated_tool_calls:** tool calls identical (name and arguments) to an earlier call of the
   run. A high count means the agent is stuck in a loop (job 1922646: 29 of 36 calls).
+- **perf_stack columns** come from the engine run's `perf/` tables (`PERF=1`). `gpu_energy_j`
+  is the GPU's energy counter over a run's requests; on a shared GPU overlapping agent runs each
+  count all of it, so compare energy per engine run (`perf_energy_j`) or per solved task across jobs.
+  `engine_flops` / `engine_read_bytes` are vLLM's own estimates (`--enable-mfu-metrics`).
 - Column names follow perf_stack's `REQUESTS` schema (`perf/ingest/schema.py`) where they overlap.
 - The proxy sets `stream_options.include_usage` on streamed requests that lack it, so every
   response carries token counts; such records list it in `injected`. Pi sets it itself.

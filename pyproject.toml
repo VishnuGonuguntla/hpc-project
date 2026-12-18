@@ -22,7 +22,7 @@ analysis = ["matplotlib>=3.9", "duckdb>=1.0", "transformers>=4.51", "jinja2>=3.1
 perf = "perf.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=9.2.0", "hypothesis>=6.112"]
+dev = ["pytest>=9.2.0", "hypothesis>=6.112", "nvidia-ml-py>=12.560"]  # nvidia-ml-py: tests check perf's NVML names
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

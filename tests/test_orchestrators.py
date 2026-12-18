@@ -1,6 +1,8 @@
 """Transport and discovery: the only two files that know about orchestrators."""
 import json
 import os
+import re
+from pathlib import Path
 
 import pytest
 
@@ -116,3 +118,11 @@ def test_gpu_agent_runs_standalone_with_no_perf_imports(tmp_path):
     assert {r["gpu_uuid"] for r in rows} == {"GPU-synthetic-0000", "GPU-synthetic-0001"}
     assert all(r["source"] == "synthetic" for r in rows)
     assert len(json.loads(devs.read_text())["devices"]) == 2
+
+
+def test_nvml_backend_calls_only_functions_that_exist():
+    """The synthetic backend never calls NVML, so a misspelt name only fails on a GPU node (job 1922909)."""
+    pynvml = pytest.importorskip("pynvml")
+    src = (Path(__file__).parent.parent / "perf/collectors/gpu_agent.py").read_text()
+    names = set(re.findall(r"self\.n\.(nvml\w+)", src))
+    assert names and not [n for n in names if not hasattr(pynvml, n)]

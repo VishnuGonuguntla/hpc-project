@@ -1717,6 +1717,7 @@ gpu = [
 [package.dev-dependencies]
 dev = [
     { name = "hypothesis" },
+    { name = "nvidia-ml-py" },
     { name = "pytest" },
 ]
 
@@ -1740,5 +1741,6 @@ provides-extras = ["gpu", "analysis"]
 [package.metadata.requires-dev]
 dev = [
     { name = "hypothesis", specifier = ">=6.112" },
+    { name = "nvidia-ml-py", specifier = ">=12.560" },
     { name = "pytest", specifier = ">=9.2.0" },
 ]

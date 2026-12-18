@@ -108,7 +108,7 @@ class NvmlBackend(Backend):
                 "mem_total_bytes": getattr(mem, "total", None),
                 "driver_version": driver,
                 "power_limit_w": (lambda v: v / 1000.0 if v else None)(
-                    self._call(self.n.nvmlDeviceGetEnforcedPowerManagementLimit, h)),
+                    self._call(self.n.nvmlDeviceGetEnforcedPowerLimit, h)),
                 "max_power_limit_w": (lambda v: v[1] / 1000.0 if v else None)(
                     self._call(self.n.nvmlDeviceGetPowerManagementLimitConstraints, h)),
                 "max_sm_clock_mhz": self._call(self.n.nvmlDeviceGetMaxClockInfo, h, 0),

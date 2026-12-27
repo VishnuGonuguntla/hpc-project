@@ -131,12 +131,15 @@ def test_perf_tables_join(tmp_path):
                          ("vllm:estimated_flops_per_gpu_total", hits * 1e12),
                          ("vllm:kv_block_lifetime_seconds_sum", hits / 10), ("vllm:kv_block_lifetime_seconds_count", hits)]]
     pd.DataFrame(rows, columns=["t_unix", "metric", "value"]).to_parquet(p / "server_samples.parquet")
-    pd.DataFrame({"t_unix": [10.0, 20.0], "energy_mj": [0.0, 1_000_000.0]}).to_parquet(p / "gpu_samples.parquet")
+    pd.DataFrame({"t_unix": [10.0, 20.0, 10.0, 20.0], "gpu_index": [0, 0, 1, 1],  # GPU 1: idle, left out
+                  "energy_mj": [0.0, 1_000_000.0, 0.0, 500_000.0],
+                  "mem_used_bytes": [3e10, 3e10, 5e8, 5e8]}).to_parquet(p / "gpu_samples.parquet")
     pd.DataFrame({"peak_flops_bf16": [300.0], "peak_hbm_bw_gbps": [1500.0]}).to_parquet(p / "devices.parquet")
     (eng / "manifest.json").write_text(json.dumps({"run_id": "batch", "mode": "batch", "perf_run": "perf/d/r"}))
     (agent / "manifest.json").write_text(json.dumps({"run_id": "agent", "serve_run": "batch", "passed": True}))
     (agent / "cpu-agent.json").write_text(json.dumps({"user_s": 1.0, "sys_s": 0.5, "max_rss_kb": 2048,
                                                       "nivcsw": 7, "nvcsw": 9, "wall_s": 3.0}))
+    (agent / "score.json").write_text(json.dumps({"task": "jacobi-omp", "of_ref": 0.8, "load_before": [1, 2]}))
     rec = lambda t: {"t_start": t, "t_end": t + 2, "status": 200, "method": "POST", "request": {}, "response": ""}
     (agent / "llm.jsonl").write_text(lines(rec(11.0), rec(13.0)))
     requests, runs, _ = analyze(tmp_path, lambda m, v: None)
@@ -148,8 +151,9 @@ def test_perf_tables_join(tmp_path):
     assert r.loc["batch", "engine_prefix_hit"] == pytest.approx(0.5) and r.loc["batch", "running_max"] == 2
     # 90e12 FLOPs in 10 s on a 300 TFLOPS GPU; 90 blocks lived 9 s in all
     assert r.loc["batch", "mfu"] == pytest.approx(0.03) and r.loc["batch", "kv_block_lifetime_mean_s"] == pytest.approx(0.1)
-    assert r.loc["batch", "solved"] == 1 and r.loc["batch", "energy_per_solved_j"] == 300.0
+    assert r.loc["batch", "solved"] == 1 and r.loc["batch", "energy_per_solved_j"] == 1000.0
     assert r.loc["agent", "agent_cpu_util"] == pytest.approx(0.5) and r.loc["agent", "agent_nivcsw"] == 7
+    assert r.loc["agent", "score_of_ref"] == 0.8 and "score_load_before" not in r  # lists left out
 
 
 def test_tool_rows_of_pi_opencode_and_codex(tmp_path):

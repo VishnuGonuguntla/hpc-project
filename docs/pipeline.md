@@ -157,7 +157,7 @@ $WORK/void/results/<date>_<time>_<jobid>_[<agent>_]<engine>_<model>_<task>_<rand
                      serve_run, perf (off|ok|failed), perf_run, perf_failed_checks, commit, started, ended
   llm.jsonl          one line per model request: timings, request, raw response, chunk arrival times
   agent.jsonl        the agent's events and tool calls
-  engine.log, proxy.log, agent.stderr.log, check.txt, checks.txt (smoke), sandbox/, session/
+  engine.log, proxy.log, agent.stderr.log, check.txt, score.json (task metrics), checks.txt (smoke), sandbox/, session/
   perf/<date>/<run>/ perf_stack's run (engine runs only: agent, batch, serve), see below
   perf.log, perf-requests.jsonl
 ```
@@ -293,4 +293,11 @@ where metric = 'vllm:kv_cache_usage_perc' order by all;
 | `slurm/fake/` | fake apptainer, engine and agent for `slurm/test_jobs.py` |
 | `slurm/agent.md` | the system prompt we add for the agent |
 | `record/llm_proxy.py` | the logging proxy |
-| `tasks/<name>/` | `prompt.md`, `files/`, `check.py` |
+| `tasks/<name>/` | `prompt.md`, `files/` (the agent's sandbox), `check.py`, optional `ref/` (reference solution, never shown to the agent) |
+
+A check runs in the agent image (gcc, make, OpenMP), one at a time per job, after the agent has
+finished; it gets the sandbox read-only as `argv[1]`, exits 0 for passed, and may print a last
+line `SCORE {json}`, saved as `score.json` and joined into `runs.parquet` as `score_*` columns.
+`tasks/jacobi-omp`: OpenMP version of a serial 2D Jacobi; scores MLUP/s and GB/s (24 B per
+update) of the agent's code, the serial code and our hand-tuned `ref/` on the same cores, timed as
+the difference of 2k and k iterations (`of_ref` = agent / reference).

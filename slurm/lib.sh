@@ -335,10 +335,16 @@ engine_alive() { kill -0 "$engine_pid" 2>/dev/null || { echo "engine died, see $
 
 run_check() {  # run_check <task>: tasks/<task>/check.py on the sandbox; sets passed
   echo "===== check"
-  # time limit: a hanging check would also hold off the stop signal
-  timeout -k 10 120 apptainer exec --cleanenv --containall --bind "$repo/tasks/$1:/task:ro" \
-    --bind "$out/sandbox:/sandbox:ro" --pwd /sandbox "$tools_sif" python3 /task/check.py /sandbox | tee "$out/check.txt"
+  # agent image: checks build and time the agent's code (gcc, make, OpenMP). One check at a time
+  # per job (lock on node-local /tmp), so batch runs do not time their code against each other.
+  # Time limit: a hanging check would also hold off the stop signal.
+  ( flock 9
+    timeout -k 10 900 apptainer exec --cleanenv --containall --bind "$repo/tasks/$1:/task:ro" \
+      --bind "$out/sandbox:/sandbox:ro" --pwd /sandbox "$agent_sif" python3 /task/check.py /sandbox
+  ) 9> "/tmp/void-check-${SLURM_JOB_ID:-$$}.lock" | tee "$out/check.txt"
   [ "${PIPESTATUS[0]}" = 0 ] && passed=true || passed=false
+  sed -n 's/^SCORE //p' "$out/check.txt" | tail -1 > "$out/score.json"  # task metrics, see tasks/*/check.py
+  [ -s "$out/score.json" ] || rm -f "$out/score.json"
 }
 
 smoke_checks() {  # engine + proxy, no agent; sets fails

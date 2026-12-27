@@ -268,9 +268,11 @@ def perf_tables(run_dir, manifest):
         dev = dev[dev["owned_by_server"]]
     server = (s.pivot_table(index="t_unix", columns="metric", values="value", aggfunc="sum")
               .rename(columns=GAUGES | COUNTERS).reset_index().sort_values("t_unix"))
-    # shortcut: energy summed over all GPUs of the job by sample time; fine for one GPU, align per GPU for TP
-    energy = (pd.read_parquet(p / "gpu_samples.parquet", columns=["t_unix", "energy_mj"])
-              .groupby("t_unix")["energy_mj"].sum().reset_index().dropna())
+    gpu = pd.read_parquet(p / "gpu_samples.parquet", columns=["t_unix", "gpu_index", "energy_mj", "mem_used_bytes"])
+    used = gpu.groupby("gpu_index")["mem_used_bytes"].max() > 2**30  # the engine's GPUs; idle ones of an
+    gpu = gpu[gpu["gpu_index"].isin(used[used].index)]                # exclusive 4-GPU job hold < 1 GiB
+    # shortcut: energy summed over the engine's GPUs by sample time; fine for one GPU, align per GPU for TP
+    energy = gpu.groupby("t_unix")["energy_mj"].sum().reset_index().dropna()
     peak = lambda c: float(dev[c].iloc[0]) if c in dev and len(dev) and pd.notna(dev[c].iloc[0]) else None
     return {"summary": json.loads((p / "summary.json").read_text()).get("metrics", {}),
             "server": server, "energy": energy, "kv_blocks": kv_blocks,
@@ -303,7 +305,9 @@ def perf_columns(row, req, perf):
     own = perf.get(row.get("run_id"))
     if own is None:
         return row
-    row.update({f"perf_{k}": own["summary"].get(k) for k in PERF_SUMMARY})
+    row.update({f"perf_{k}": own["summary"].get(k) for k in PERF_SUMMARY})  # perf's: all GPUs of the job
+    e = own["energy"]["energy_mj"]
+    row["gpu_energy_j"] = (e.iloc[-1] - e.iloc[0]) / 1000 if len(e) > 1 else None  # the engine's GPUs only
     srv = own["server"]
     delta = lambda c: srv[c].max() - srv[c].min() if c in srv else None
     hits, queries = delta("prefix_hits"), delta("prefix_queries")
@@ -361,7 +365,7 @@ def add_solved(runs):
         engine = runs["serve_run"].where(runs["serve_run"].fillna("") != "", runs["run_id"])
     solved = runs["run_id"].map((runs["passed"] == True).groupby(engine).sum()).replace(0, np.nan)  # noqa: E712
     runs["solved"] = solved.where(runs["perf_energy_j"].notna())
-    runs["energy_per_solved_j"] = runs["perf_energy_j"] / runs["solved"]
+    runs["energy_per_solved_j"] = runs["gpu_energy_j"] / runs["solved"]
     if "output_tokens" in runs:
         tokens = runs["run_id"].map(runs.groupby(engine)["output_tokens"].sum(min_count=1))
         runs["output_tokens_per_solved"] = tokens / runs["solved"]
@@ -370,7 +374,7 @@ def add_solved(runs):
 
 def analyze(root, tokenizer=hf_tokenizer):
     """-> requests, runs, tools tables. tokenizer(model, revision) -> encode(request) -> token ids, or None."""
-    req_frames, manifests, encoders, perf, cpu, tools = [], [], {}, {}, {}, []
+    req_frames, manifests, encoders, perf, cpu, scores, tools = [], [], {}, {}, {}, {}, []
     for run in sorted(p for p in Path(root).iterdir() if p.is_dir()):
         mpath, lpath = run / "manifest.json", run / "llm.jsonl"
         if not mpath.exists() and not lpath.exists():
@@ -388,6 +392,9 @@ def analyze(root, tokenizer=hf_tokenizer):
         tools += tool_rows(run_id, manifest.get("agent"), run / "agent.jsonl")
         if (run / "cpu-agent.json").exists():  # CPU_STATS=1
             cpu[run_id] = json.loads((run / "cpu-agent.json").read_text())
+        if (run / "score.json").exists():  # the task's own metrics from its check (tasks/*/check.py)
+            score = json.loads((run / "score.json").read_text())
+            scores[run_id] = {f"score_{k}": v for k, v in score.items() if not isinstance(v, (list, dict))}
     requests = pd.concat(req_frames, ignore_index=True) if any(len(f) for f in req_frames) else pd.DataFrame()
     if not requests.empty:
         requests = add_server_state(add_shared_prefix(requests), perf)
@@ -400,6 +407,7 @@ def analyze(root, tokenizer=hf_tokenizer):
         if c:
             row.update({f"agent_{k}": c[k] for k in ("user_s", "sys_s", "max_rss_kb", "nivcsw", "nvcsw")})
             row["agent_cpu_util"] = (c["user_s"] + c["sys_s"]) / c["wall_s"] if c["wall_s"] else None
+        row.update(scores.get(m.get("run_id"), {}))
         t = tools[tools["run_id"] == m.get("run_id")] if not tools.empty else tools
         if not t.empty:
             row.update({"tool_calls_logged": len(t), "tool_errors": int(t["error"].sum()),

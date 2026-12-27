@@ -1,0 +1,3 @@
+#!/bin/sh
+# macOS has no flock: run_check's lock is a no-op in the job tests
+exit 0

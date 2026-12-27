@@ -46,7 +46,8 @@ def test_deadline_writes_manifest_and_stops_everything(tmp_path):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
     env = os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "WORK": str(tmp_path), "TMPDIR": str(scratch),
-                        "SLURM_SUBMIT_DIR": str(REPO), "SLURM_JOB_ID": "42"}
+                        "SLURM_SUBMIT_DIR": str(REPO), "SLURM_JOB_ID": "42",
+                        "MODEL": "Qwen/Qwen3-4B"}
     pids = tmp_path / "pids"
 
     job = subprocess.Popen(["bash", str(REPO / "slurm/run.sbatch"), "agent", "hello-edit"], env=env)
@@ -81,7 +82,8 @@ def fake_job_env(tmp_path, job_id, tool_s=0.3):
     (tmp_path / "scratch").mkdir()
     return root, os.environ | {"PATH": f"{REPO / 'slurm/fake'}:{os.environ['PATH']}", "WORK": str(tmp_path),
                                "TMPDIR": str(tmp_path / "scratch"), "FAKE_PY": sys.executable,
-                               "FAKE_TOOL_S": str(tool_s), "PERF_GPU": "synthetic", "SLURM_SUBMIT_DIR": str(REPO), "SLURM_JOB_ID": job_id}
+                               "FAKE_TOOL_S": str(tool_s), "PERF_GPU": "synthetic", "SLURM_SUBMIT_DIR": str(REPO), "SLURM_JOB_ID": job_id,
+                               "MODEL": "Qwen/Qwen3-4B"}
 
 
 def manifests(root):

@@ -1,4 +1,4 @@
-# How a run works
+# Agents: how a run works
 
 We run a coding agent (Pi, OpenCode or Codex) next to an inference engine (vLLM) on one GPU node, inside one Slurm
 job. A proxy between them logs every model request. Each run gets one results folder that DuckDB
@@ -9,12 +9,12 @@ can query.
 ```mermaid
 flowchart LR
   subgraph FE["Frontend (has internet)"]
-    S["slurm/setup.sh amd64|arm64"]
+    S["setup.sh cluster amd64|arm64"]
   end
   subgraph W["$WORK/void (shared file system)"]
     I["images/&lt;arch&gt;/<br/>vllm-v0.26.0.sif<br/>node22.sif<br/>python3.12.sif"]
     A["agents/&lt;agent&gt;-&lt;version&gt;/"]
-    M["models/Qwen3-4B/<br/>+ REVISION"]
+    M["models/&lt;model&gt;/<br/>+ REVISION"]
     R["results/&lt;run_id&gt;/"]
   end
   subgraph N["GPU node (one Slurm job, no internet)"]
@@ -31,33 +31,14 @@ flowchart LR
   C -- "passed" --> R
 ```
 
-## 1. Setup (once, on the frontend)
+## 1. Setup and agents
 
-```bash
-bash slurm/setup.sh amd64        # CPU type of the GPU node: amd64 (TinyGPU, blackultra1) or arm64 (gracehop1)
-MODEL=Qwen/Qwen3-8B bash slurm/setup.sh amd64   # add another model
-```
-
-The frontend has internet; the GPU nodes may not. So everything is downloaded once to `$WORK/void`.
-Re-running skips what is already there.
-
-| Step | Goes to | What it is |
-|---|---|---|
-| Engine image | `images/<arch>/vllm-<tag>.sif` | vLLM with CUDA and PyTorch, about 8 GB |
-| Agent image | `images/<arch>/node22.sif` | Node.js, gcc, make, python3: the agent's tools |
-| Agent | `agents/<agent>-<version>/` | the agent's npm package (for the node's CPU type), mounted read-only into the agent container |
-| Tools image | `images/<arch>/python3.12.sif` | small Python for the proxy and the task checks |
-| Proxy packages | `pydeps/<arch>/` | httpx2, starlette, uvicorn |
-| Model | `models/<name>/` | Hugging Face snapshot at a pinned commit (`REVISION`) |
-| Record | `setup-<arch>.txt` | versions and image checksums |
-
-What is used is set in `slurm/config.env`: `ENGINE`, `ENGINE_TAG`, `ENGINE_ARGS`, `AGENT`,
-`AGENT_VERSION`, `MODEL`, `MAX_LEN`, `AGENT_TIMEOUT`.
+Setup is one script, run once on the frontend: [setup.md](setup.md#cluster).
 
 ### Agents
 
 ```bash
-AGENT=opencode bash slurm/setup.sh amd64                                    # once per agent
+AGENT=opencode bash setup.sh cluster amd64                                  # once per agent
 sbatch -p a100 --gres=gpu:a100:1 --export=NONE,AGENT=opencode slurm/run.sbatch agent hello-edit
 ```
 
@@ -239,7 +220,7 @@ tool calls, time between requests, energy per solved task, MFU/MBU.
 
 ### perf_stack collectors (`PERF=1`, the default)
 
-In every `agent`, `batch` and `serve` job, `perf observe` (perf_stack, `docs/perfstack.md`) runs
+In every `agent`, `batch` and `serve` job, `perf observe` (perf_stack, [perf.md](perf.md)) runs
 next to the engine, in the tools image with `--nv`:
 
 1. after the engine is up: checks vLLM's metric names, waits until the engine is idle, then scrapes
@@ -284,7 +265,7 @@ where metric = 'vllm:kv_cache_usage_perc' order by all;
 | File | Role |
 |---|---|
 | `slurm/config.env` | engine, agent, model, versions |
-| `slurm/setup.sh` | the downloads (frontend) |
+| `setup.sh` | the downloads (`cluster`: on the frontend) |
 | `slurm/lib.sh` | all steps of a run |
 | `slurm/run.sbatch` | the job: `smoke` / `agent <task>` / `serve` |
 | `slurm/agent.sh` | an agent in a running serve job (a task, or `--chat`) |
@@ -295,9 +276,4 @@ where metric = 'vllm:kv_cache_usage_perc' order by all;
 | `record/llm_proxy.py` | the logging proxy |
 | `tasks/<name>/` | `prompt.md`, `files/` (the agent's sandbox), `check.py`, optional `ref/` (reference solution, never shown to the agent) |
 
-A check runs in the agent image (gcc, make, OpenMP), one at a time per job, after the agent has
-finished; it gets the sandbox read-only as `argv[1]`, exits 0 for passed, and may print a last
-line `SCORE {json}`, saved as `score.json` and joined into `runs.parquet` as `score_*` columns.
-`tasks/jacobi-omp`: OpenMP version of a serial 2D Jacobi; scores MLUP/s and GB/s (24 B per
-update) of the agent's code, the serial code and our hand-tuned `ref/` on the same cores, timed as
-the difference of 2k and k iterations (`of_ref` = agent / reference).
+Tasks, checks and scores: [benchmarking.md](benchmarking.md#agent-tasks).

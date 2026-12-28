@@ -1,4 +1,4 @@
-# void-agents (branch `node`)
+# void-agents
 
 A coding agent (Pi, OpenCode or Codex: `AGENT` in `slurm/config.env`) and an inference engine (vLLM today) run in one Slurm job on an HPC GPU node. Our proxy
 records every model request.
@@ -7,15 +7,25 @@ records every model request.
 engine (GPU) <- record/llm_proxy.py -> llm.jsonl <- agent (CPU, only /sandbox writable)
 ```
 
-## Setup (once, on a frontend)
+## Setup
 
 ```bash
-bash slurm/setup.sh amd64     # TinyGPU, blackultra1;  arm64 for gracehop1
+bash setup.sh cluster amd64    # on a frontend: TinyGPU, blackultra1;  arm64 for gracehop1
+bash setup.sh laptop           # on a Linux laptop or WSL2;  --check only reports what is there
 ```
 
-Engine, agent, model and versions are set in `slurm/config.env`. Everything goes to `$WORK/void`.
+Engine, agent, model and versions are set in `slurm/config.env`. On the cluster everything goes to
+`$WORK/void`; on a laptop, set the paths of your agents and models in `.env/paths.env`.
+Details: [docs/setup.md](docs/setup.md).
 
-## Run (from the repo root)
+## Benchmark on a laptop
+
+```bash
+bash scripts/bench.sh mock smoke                              # test the pipeline, no model
+MODEL=tinyllama-1.1b bash scripts/bench.sh cpu cpu-smoke      # or gpu
+```
+
+## Run agents on the cluster (from the repo root)
 
 ```bash
 sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch agent hello-edit   # agent solves tasks/hello-edit
@@ -33,12 +43,18 @@ On the Testcluster, use `-w <node>` instead of `-p/--gres`. Every run gets its o
 `agent.jsonl`, the logs and the sandbox. Query them with DuckDB:
 `select * from read_json('results/*/manifest.json')`.
 
-New engine or agent: add a case in `slurm/lib.sh` (`start_engine`, `run_agent`) and in
-`slurm/setup.sh` (`install_engine`, `install_agent`).
+New engine or agent: add a case in `slurm/config.env` (agent package and version), `slurm/lib.sh`
+(`start_engine`, `run_agent`) and `setup.sh` (`install_engine`, `install_agent`).
 
 A task is `tasks/<name>/` with `prompt.md`, `files/` and `check.py`.
 
-How it all fits together: [docs/pipeline.md](docs/pipeline.md). Tests: `uv run pytest`.
+## Docs
 
-Performance stack (vLLM `/metrics` scraper, GPU sampler, load generator, analysis; from branch
-`perf_stack`): [docs/perfstack.md](docs/perfstack.md), code in `perf/`, tests in `tests/`.
+| File | Content |
+|---|---|
+| [docs/setup.md](docs/setup.md) | setup on the cluster and on a laptop, troubleshooting |
+| [docs/agents.md](docs/agents.md) | how an agent run works, results, metrics, collectors |
+| [docs/perf.md](docs/perf.md) | the performance stack in `perf/`: what it records and why |
+| [docs/benchmarking.md](docs/benchmarking.md) | laptop benchmarks, workloads, agent tasks, ParEval |
+
+Tests: `uv run pytest`.

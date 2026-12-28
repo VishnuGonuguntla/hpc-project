@@ -19,12 +19,8 @@ case $ENGINE in
   vllm) engine_sif=$images/vllm-$ENGINE_TAG.sif ;;
   *) echo "FATAL: ENGINE=$ENGINE not supported"; exit 1 ;;
 esac
-case $AGENT in  # npm package; all run in node22.sif (node, gcc, make, python3)
-  pi) agent_pkg=@earendil-works/pi-coding-agent ;;
-  opencode) agent_pkg=opencode-ai ;;
-  codex) agent_pkg=@openai/codex ;;
-  *) echo "FATAL: AGENT=$AGENT not supported"; exit 1 ;;
-esac
+[ -n "$agent_pkg" ] || { echo "FATAL: AGENT=$AGENT not supported"; exit 1; }
+# all agents run in node22.sif (node, gcc, make, python3)
 agent_sif=$images/node22.sif agent_dir=$root/agents/$AGENT-$AGENT_VERSION
 agent_ready=$agent_dir/node_modules/$agent_pkg/package.json
 
@@ -33,7 +29,7 @@ require() {  # require [file...]: stop at once if setup.sh has not run
   local perf_deps=
   [ "$PERF" = 1 ] && perf_deps=$pydeps/pyarrow
   for f in "$engine_sif" "$agent_sif" "$agent_ready" "$tools_sif" "$model_dir/REVISION" "$pydeps/httpx2" $perf_deps "$@"; do
-    [ -e "$f" ] || { echo "FATAL: missing $f (run slurm/setup.sh $arch first)"; exit 1; }
+    [ -e "$f" ] || { echo "FATAL: missing $f (run: bash setup.sh cluster $arch)"; exit 1; }
   done
   command -v apptainer >/dev/null || module load apptainer
   if [ "$CPU_STATS" = 1 ] && ! command -v python3 >/dev/null; then

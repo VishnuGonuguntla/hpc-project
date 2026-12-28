@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Download the models in laptop/models.txt from Hugging Face, each pinned to one commit.
+"""Download the models in config/laptop-models.txt from Hugging Face, each pinned to one commit.
 
-    python3 laptop/pull_models.py                    # all models; already downloaded ones are skipped
-    python3 laptop/pull_models.py tinyllama-1.1b     # only this one
-    python3 laptop/pull_models.py --update           # move "latest" models to the newest commit
-    python3 laptop/pull_models.py --list             # what is pinned and downloaded
+    python3 scripts/pull_models.py                    # all models; already downloaded ones are skipped
+    python3 scripts/pull_models.py tinyllama-1.1b     # only this one
+    python3 scripts/pull_models.py --update           # move "latest" models to the newest commit
+    python3 scripts/pull_models.py --list             # what is pinned and downloaded
 
 The files go to the normal Hugging Face cache (~/.cache/huggingface, or $HF_HOME), where vLLM
-finds them by id. laptop/models.lock records name, id, commit and size; bench.sh reads it, so
+finds them by id. config/laptop-models.lock records name, id, commit and size; bench.sh reads it, so
 vLLM serves exactly that commit and never downloads during a run. Commit models.lock: with it,
 everyone who runs this script gets the same weights. It holds no paths, so it fits any machine.
 
 Why pin: a repo on Hugging Face can change under the same name (new weights, a new chat
 template). Without the commit, two runs of "the same model" are not comparable.
 
-Downloads run with the `hf` tool in vllm-cpu.sif ($SIF_DIR, default ~/sif), so nothing has to
-be installed. Gated models (e.g. Llama) need: export HF_TOKEN=<your token>.
+`bash setup.sh laptop` runs this with the paths of .env/paths.env. Downloads run with the `hf` tool
+in vllm-cpu.sif or vllm-gpu.sif ($SIF_DIR, default ~/sif), so nothing has to be installed. Gated models (e.g. Llama) need: export HF_TOKEN=<your token>.
 Standard library only.
 """
 import argparse
@@ -28,9 +28,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-MODELS, LOCK = HERE / "models.txt", HERE / "models.lock"
-SIF = Path(os.environ.get("SIF_DIR", Path.home() / "sif")) / "vllm-cpu.sif"
+CONFIG = Path(__file__).resolve().parent.parent / "config"
+MODELS, LOCK = CONFIG / "laptop-models.txt", CONFIG / "laptop-models.lock"
+SIF_DIR = Path(os.environ.get("SIF_DIR", Path.home() / "sif"))
 HF_HOME = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
 
 
@@ -86,12 +86,15 @@ def pull(name, model, lock, update):
         print(f"{name}: already there ({commit[:12]})")
         return
     print(f"{name}: downloading {model['id']} at {commit[:12]} ...", flush=True)
-    if not SIF.exists():
-        sys.exit(f"missing {SIF}: pull it first (laptop/README.md, step 4) or set SIF_DIR")
+    sif = next((s for s in (SIF_DIR / "vllm-cpu.sif", SIF_DIR / "vllm-gpu.sif") if s.exists()), None)
+    if not sif:
+        sys.exit(f"no vllm-cpu.sif or vllm-gpu.sif in {SIF_DIR}: run `bash setup.sh laptop` or set SIF_DIR")
+    HF_HOME.mkdir(parents=True, exist_ok=True)     # --bind: it may be outside the home folder
     # only what vLLM needs: safetensors weights, config, tokenizer (not .bin/.pth/.gguf copies)
     include = [arg for pattern in ("*.json", "*.safetensors", "*.model", "*.txt", "*.tiktoken", "*.py")
                for arg in ("--include", pattern)]
-    rc = subprocess.run(["apptainer", "exec", "--userns", str(SIF), "hf", "download", model["id"],
+    rc = subprocess.run(["apptainer", "exec", "--userns", "--bind", str(HF_HOME), "--env", f"HF_HOME={HF_HOME}",
+                         str(sif), "hf", "download", model["id"],
                          "--revision", commit, *include]).returncode
     if rc != 0 or not (snap / "config.json").exists():
         sys.exit(f"{name}: download failed (exit code {rc})")
@@ -116,7 +119,7 @@ def show(models, lock):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("names", nargs="*", help="models from laptop/models.txt (default: all)")
+    p.add_argument("names", nargs="*", help="models from config/laptop-models.txt (default: all)")
     p.add_argument("--update", action="store_true", help='move "latest" models to the newest commit')
     p.add_argument("--list", action="store_true", help="show what is pinned and downloaded")
     args = p.parse_args()

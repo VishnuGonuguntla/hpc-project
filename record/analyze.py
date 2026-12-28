@@ -20,7 +20,7 @@ Cache columns per request:
                         true when the agent or the chat template changed earlier context (e.g.
                         Qwen3 drops old reasoning at a new user message), so the cache misses after it
 
-Engine and GPU columns come from perf_stack's tables (<engine run>/<perf_run>/, see docs/pipeline.md):
+Engine and GPU columns come from perf_stack's tables (<engine run>/<perf_run>/, see docs/agents.md):
   requests: kv_usage_at_send, running_at_send, waiting_at_send   (engine state when the request left)
   every run with requests: gpu_energy_j over its requests' span (a shared GPU: overlapping agent
                         runs each count all of it)

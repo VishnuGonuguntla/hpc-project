@@ -70,7 +70,7 @@ perf list
 ```
 
 In Apptainer containers on a laptop (harness image, vLLM on CPU or GPU, one-command
-benchmark): [laptop/README.md](../laptop/README.md).
+benchmark): [benchmarking.md](benchmarking.md#on-a-laptop).
 
 Useful flags: `--set workload.output_len=256` overrides any spec field;
 `--no-collect` runs the load with the collectors off, so you can measure the
@@ -481,7 +481,9 @@ written** — recording a per-chunk timestamp array is a small upstream change.
 | `perf/load/bench_serve.py` | `vllm bench serve` wrapper and result parser |
 | `docker/compose.cpu.yaml` | real vLLM on CPU, for pinning metric names |
 | `scripts/launch_vllm.sh` | UUID-pinned launch, topology and clock capture |
-| `laptop/` | Apptainer on a laptop: `perfstack.def`, `bench.sh` and a walkthrough |
+| `docker/perfstack.def` | this stack as an Apptainer image |
+| `scripts/bench.sh` | one-command benchmark on a laptop (`scripts/env.sh`: its paths) |
+| `scripts/pull_models.py`, `config/laptop-models.txt` | the laptop models, pinned to a commit |
 
 Orchestrator-agnostic by design: Slurm and Kubernetes specifics are confined to
 `perf/transport.py` and `perf/discovery.py` (Slurm = `SLURM_JOB_NODELIST` +

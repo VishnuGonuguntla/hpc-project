@@ -12,7 +12,7 @@ unset SLURM_EXPORT_ENV
 #                  once; one results folder per agent run (slurm/agent.sh), linked by serve_run
 #   smoke          proxy + checks, no agent
 #   serve          engine only, until the deadline; run agents in it with slurm/agent.sh
-# From the repo root, after slurm/setup.sh:
+# From the repo root, after setup.sh cluster:
 #   sbatch -p a100 --gres=gpu:a100:1 slurm/run.sbatch agent hello-edit   # TinyGPU
 #   sbatch -w blackultra1 slurm/run.sbatch smoke                         # Testcluster
 # Results in $WORK/void/results/<run_id>/; manifest.json: status ok | failed | timeout (deadline)

@@ -16,8 +16,8 @@ TODO.md
 .claude/
 .DS_Store
 
-# secrets and personal profiles (SSH host, paths)
 .env
+.env/
 config/**/*.local.toml
 
 # job output

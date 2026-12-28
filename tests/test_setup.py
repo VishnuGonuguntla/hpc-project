@@ -1,26 +1,27 @@
 """Run setup.sh and scripts/bench.sh on a copy of the repo with a fake apptainer; nothing is downloaded."""
-import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).parent.parent
 TAG = "v0.26.0"
-# perfstack.sif holds tests/ but not the setup scripts
-pytestmark = pytest.mark.skipif(not (REPO / "setup.sh").exists(), reason="needs the full repo")
-# logs every call; build and pull create the image, `hf download` the snapshot, npm/pip their folders
+# logs every call; pull creates the image, `hf download` the snapshot, pip its folder. With FAKE_PY,
+# python3 in a container is that Python, so our code really runs
 APPTAINER = r"""#!/bin/bash
 echo "$*" >> "$LOG"
 case $1 in
-  build) touch "$2" ;;
   pull) for a; do case $a in *.sif|*.sif.tmp) touch "$a" ;; esac; done ;;
   exec)
     if [[ $* =~ hf\ download\ ([^ ]+)\ --revision\ ([^ ]+) ]]; then
       d="$HF_HOME/hub/models--${BASH_REMATCH[1]/\//--}/snapshots/${BASH_REMATCH[2]}"
       mkdir -p "$d"; echo '{}' > "$d/config.json"
-    fi ;;
+    fi
+    if [[ $* =~ pip\ install.*--target\ ([^ ]+) ]]; then mkdir -p "${BASH_REMATCH[1]}"; exit; fi
+    while [[ $1 != *.sif ]]; do shift; done
+    if [ "$2" = python3 ] && [ -n "$FAKE_PY" ]; then shift 2; exec "$FAKE_PY" "$@"; fi ;;
 esac
 """
 
@@ -103,27 +104,52 @@ def test_a_wrong_path_is_an_error(box, text):
 def test_shell_variable_wins_over_paths_env(box):
     box.paths("SIF_DIR=/from/file\n")
     r = box.run("setup.sh", "laptop", "--check", SIF_DIR="/from/shell")
-    assert "/from/shell/perfstack.sif" in r.stdout and "/from/file" not in r.stdout
+    assert "/from/shell/python.sif" in r.stdout and "/from/file" not in r.stdout
 
 
 def test_install_once_then_only_what_changed(box):
     r = box.run("setup.sh", "laptop", "--engine", "gpu")
     assert r.returncode == 0, r.stdout + r.stderr
     first = box.calls()
-    assert sum(c.startswith("build") for c in first) == 1
-    assert [c.split()[-1] for c in first if c.startswith("pull")] == [f"docker://vllm/vllm-openai:{TAG}"]
+    assert [c.split()[-1] for c in first if c.startswith("pull")] == ["docker://python:3.12-slim",
+                                                                     f"docker://vllm/vllm-openai:{TAG}"]
+    (pip,) = [c for c in first if "pip install" in c]
+    assert "pyarrow==" in pip and "httpx2==" in pip and "transformers==" in pip
     downloads = [c for c in first if "hf download" in c]
     assert len(downloads) == 2 and all("vllm-gpu.sif" in c for c in downloads)  # no CPU image needed
 
     box.log.write_text("")
-    os.utime(box.repo / "config/laptop-models.lock", (4e9, 4e9))  # written by the pull: no reason to rebuild
     assert box.run("setup.sh", "laptop", "--engine", "gpu").returncode == 0
-    assert [c for c in box.calls() if "perf doctor" not in c] == []
+    assert [c for c in box.calls() if "perf.cli doctor" not in c] == []
 
     box.log.write_text("")
-    os.utime(box.repo / "perf/cli.py", (4e9, 4e9))  # newer code: rebuild the harness
+    script = box.repo / "setup.sh"
+    script.write_text(script.read_text().replace("duckdb==", "duckdb==9"))  # another version: install again
     assert box.run("setup.sh", "laptop", "--engine", "gpu", ENGINE_TAG="v9").returncode == 0
-    assert [c.split()[0] for c in box.calls()][:2] == ["build", "pull"]
+    calls = box.calls()
+    assert sum("pip install" in c for c in calls) == 1
+    assert [c.split()[-1] for c in calls if c.startswith("pull")] == ["docker://vllm/vllm-openai:v9"]
+
+
+def test_a_package_that_does_not_import_stops_setup_and_is_installed_again(box):
+    broken = program(box.home / "python", "#!/bin/sh\nexit 1\n")
+    r = box.run("setup.sh", "laptop", FAKE_PY=str(broken))
+    assert r.returncode != 0 and "does not import" in r.stderr
+    box.log.write_text("")
+    assert box.run("setup.sh", "laptop").returncode == 0
+    assert any("pip install" in c for c in box.calls())
+
+
+def test_mock_benchmark_after_setup_end_to_end(box):
+    program(box.bin / "sleep", "#!/bin/sh\nexec /bin/sleep 0.5\n")
+    env = {"FAKE_PY": sys.executable}  # our code really runs: fake vLLM, load, collectors, analysis
+    r = box.run("setup.sh", "laptop", "--engine", "cpu")
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = box.run("scripts/bench.sh", "mock", "smoke", **env)
+    assert r.returncode == 0 and "[PASS]" in r.stdout, r.stdout + r.stderr
+    assert len(list(box.repo.glob("runs/*/*/summary.json"))) == 1
+    r = box.run("scripts/python.sh", "-m", "perf.cli", "list", **env)
+    assert r.returncode == 0 and "smoke" in r.stdout, r.stdout + r.stderr
 
 
 def test_bench_serves_a_local_model_folder(box):
@@ -131,8 +157,9 @@ def test_bench_serves_a_local_model_folder(box):
     model.mkdir(parents=True)
     (model / "config.json").write_text("{}")
     (box.home / "sif").mkdir()
-    for sif in ("perfstack.sif", "vllm-cpu.sif"):
+    for sif in ("python.sif", "vllm-cpu.sif"):
         (box.home / "sif" / sif).touch()
+    (box.home / "sif/pydeps").mkdir()
     box.paths("MODEL_DIRS=$HOME/models\n")
     program(box.bin / "sleep", "#!/bin/sh\nexec /bin/sleep 0.1\n")
     r = box.run("scripts/bench.sh", "cpu", "cpu-smoke", MODEL="My-Model")

@@ -18,8 +18,8 @@ MODEL=tinyllama-1.1b bash scripts/bench.sh cpu cpu-smoke      # real vLLM on the
 MODEL=tinyllama-1.1b bash scripts/bench.sh gpu cpu-smoke      # real vLLM on an NVIDIA GPU
 ```
 
-`bench.sh` starts the engine container, waits for `/metrics`, runs `perf run` from `perfstack.sif`, and stops
-the engine, also after a failure or Ctrl-C. The engine's output is in `logs/engine-*.log`. A run ends with an
+`bench.sh` starts the engine container, waits for `/metrics`, runs `perf run` in the Python container, and
+stops the engine, also after a failure or Ctrl-C. The engine's output is in `logs/engine-*.log`. A run ends with an
 `=== invariants ===` block, where every line should read `[PASS]`.
 
 Timings on a CPU only show that the pipeline works; they say nothing about GPU performance. Without a GPU,
@@ -74,39 +74,33 @@ apptainer exec --nv ~/sif/vllm-gpu.sif vllm serve Qwen/Qwen2.5-0.5B-Instruct \
 Terminal 2, the benchmark (wait until terminal 1 prints *"Application startup complete"*):
 
 ```bash
-apptainer exec --nv ~/sif/perfstack.sif perf run --model vllm-cpu --workload cpu-smoke \
+bash scripts/python.sh -m perf.cli run --model vllm-cpu --workload cpu-smoke \
   --base-url http://127.0.0.1:8000 --set 'server.name="laptop-gpu"' --set 'server.dtype="auto"' \
   --set server.max_model_len=2048 --set server.max_num_seqs=16 --set server.gpu_memory_utilization=0.8
 ```
 
 ```bash
-apptainer exec --nv ~/sif/perfstack.sif perf sweep --model vllm-cpu --workload cpu-smoke \
+bash scripts/python.sh -m perf.cli sweep --model vllm-cpu --workload cpu-smoke \
   --base-url http://127.0.0.1:8000 --rates 1,2,4,8 --set 'server.name="laptop-gpu"'
 ```
 
 The `--set server.*` flags make the run's manifest say what the engine really ran with, because
-the `vllm-cpu` profile describes the CPU container. For the CPU engine, use the same commands
-without `--nv` and with `vllm-cpu.sif`.
+the `vllm-cpu` profile describes the CPU container. For the CPU engine, start `vllm-cpu.sif`
+without `--nv`.
 
 ### Look at the results
 
 ```bash
-apptainer exec ~/sif/perfstack.sif perf list
+bash scripts/python.sh -m perf.cli list
+bash scripts/python.sh -m perf.cli analyze
+bash scripts/python.sh -m perf.cli validate
 ```
 
-```bash
-apptainer exec ~/sif/perfstack.sif perf analyze
-```
+`analyze` and `validate` use the most recent run; pass a run folder to choose another.
+Every run is a folder of Parquet files. To query all of them with DuckDB:
 
 ```bash
-apptainer exec ~/sif/perfstack.sif perf validate
-```
-
-`perf analyze` and `perf validate` use the most recent run; pass a run folder to choose another.
-Every run is a folder of Parquet files. To query all of them with DuckDB, which is in the image:
-
-```bash
-apptainer exec ~/sif/perfstack.sif python -c "import duckdb; print(duckdb.sql(\"\"\"
+bash scripts/python.sh -c "import duckdb; print(duckdb.sql(\"\"\"
   select phase, count(*) n, quantile(ttft_s, 0.95) ttft_p95, quantile(e2e_s, 0.95) e2e_p95
   from 'runs/*/*/requests.parquet' group by 1\"\"\"))"
 ```

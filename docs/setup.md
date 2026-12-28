@@ -35,8 +35,9 @@ What is used is set in `slurm/config.env`: `ENGINE`, `ENGINE_TAG`, `ENGINE_ARGS`
 
 Linux only for now; on Windows, use a WSL2 shell (Ubuntu). You need:
 
-- [Apptainer](https://apptainer.org/docs/admin/main/installation.html) and `python3`
+- [Apptainer](https://apptainer.org/docs/admin/main/installation.html), `python3` and `curl`
 - about 15 GB of free disk for the GPU engine image, plus about 3 GB for the models
+  and up to 1.5 GB for the Python packages
 - for the GPU engine: a working `nvidia-smi` (no CUDA install; `--nv` passes the driver into the container)
 
 ```bash
@@ -48,9 +49,13 @@ The engine is `gpu` if `nvidia-smi` works, else `cpu`; `--engine` overrides this
 
 | Item | Goes to | What it is |
 |---|---|---|
-| `perfstack.sif` | `~/sif` | the benchmark harness, built from `docker/perfstack.def`; rebuilt when the code is newer |
+| `python.sif` | `~/sif` | plain Python 3.12, the same image the cluster uses for proxy and perf |
+| Python packages | `~/sif/pydeps` | what `perf/`, the proxy and `record/analyze.py` need; versions pinned in `setup.sh` |
 | `vllm-cpu.sif` or `vllm-gpu.sif` | `~/sif` | the engine, same vLLM version as on the cluster |
 | models | Hugging Face cache | those in `config/laptop-models.txt`, each at a pinned commit |
+
+Nothing is built: the repo and the packages are mounted into the Python container, so a code change needs no
+new setup. Setup imports every package once and then runs `perf doctor`.
 
 Coding agents (Pi, OpenCode, Codex) are found and reported, not installed; setup prints the `npm`
 command for the cluster's version. They are not used on a laptop yet: `slurm/lib.sh` needs a Slurm job.
@@ -65,7 +70,7 @@ edit; setup never overwrites it.
 | `PI_BIN`, `OPENCODE_BIN`, `CODEX_BIN` | found on `PATH` | the agents' programs |
 | `MODEL_DIRS` | none | folders with models you already have, separated by `:`; each model is a subfolder with a `config.json` |
 | `HF_HOME` | `~/.cache/huggingface` | Hugging Face cache |
-| `SIF_DIR` | `~/sif` | Apptainer images |
+| `SIF_DIR` | `~/sif` | Apptainer images and Python packages |
 
 A wrong agent or model path is an error. `HF_HOME` and `SIF_DIR` are created if missing. Variables set in
 your shell win over the file.
@@ -85,10 +90,13 @@ Hugging Face repo can change under the same name and two runs would then not be 
 Run directly, `pull_models.py` does not read `.env/paths.env`: export `HF_HOME` and `SIF_DIR` if you changed them.
 Gated models (Llama, Gemma) need `export HF_TOKEN=<your token>` first.
 
-### Check the harness image
+### Run Python in the container
+
+`scripts/python.sh` is Python with all packages and this repo:
 
 ```bash
-apptainer exec --userns --pwd /opt/perfstack ~/sif/perfstack.sif python -m pytest -q -p no:cacheprovider tests
+bash scripts/python.sh -m perf.cli doctor
+bash scripts/python.sh record/analyze.py results/    # a copy of the cluster's results
 ```
 
 ### Troubleshooting
@@ -96,8 +104,7 @@ apptainer exec --userns --pwd /opt/perfstack ~/sif/perfstack.sif python -m pytes
 | What you see | What to do |
 |---|---|
 | `FATAL: ... failed to open /dev/fuse` or a capability error | add `--userns`: `apptainer exec --userns ...` (`bench.sh` already does) |
-| build: *you must be root*, a fakeroot error, or *no mapping entry found in /etc/subuid* | `sudo apptainer config fakeroot --add $USER`, then run setup again; or build once with `sudo apptainer build ~/sif/perfstack.sif docker/perfstack.def` |
-| pull or build runs out of space | images unpack in `$SIF_DIR/tmp`; to use another disk, set `APPTAINER_TMPDIR` and `APPTAINER_CACHEDIR` |
+| pull runs out of space | images unpack in `$SIF_DIR/tmp`; to use another disk, set `APPTAINER_TMPDIR` and `APPTAINER_CACHEDIR` |
 | CPU engine: `Illegal instruction` | the prebuilt CPU image needs newer CPU instructions than this laptop has; use the GPU path or another laptop |
 | setup says `is not a program` or `no folder` | a path in `.env/paths.env` is wrong |
 | GPU engine: *CUDA driver version is insufficient* | update the NVIDIA driver, or pull an older `vllm/vllm-openai` tag |

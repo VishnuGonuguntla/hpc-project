@@ -1,6 +1,6 @@
 #!/bin/bash
 # One perfstack benchmark on a laptop: start the engine container, wait for /metrics,
-# run the load + collectors from perfstack.sif, stop the engine.
+# run the load + collectors (perf/) in the python container, stop the engine.
 #   bash scripts/bench.sh mock [workload]   # fake vLLM, seconds, no download
 #   bash scripts/bench.sh cpu  [workload]   # real vLLM on the CPU (vllm-cpu.sif)
 #   bash scripts/bench.sh gpu  [workload]   # real vLLM on an NVIDIA GPU (vllm-gpu.sif)
@@ -57,9 +57,11 @@ PORT=8000
 run=(apptainer exec --userns)
 
 [ -f config/workloads/$workload.toml ] || { echo "run from the repo root (no config/workloads/$workload.toml)"; exit 1; }
-for sif in perfstack.sif $([ "$engine" = mock ] || echo "vllm-$engine.sif"); do
+for sif in python.sif $([ "$engine" = mock ] || echo "vllm-$engine.sif"); do
   [ -f "$SIF_DIR/$sif" ] || { echo "missing $SIF_DIR/$sif: run bash setup.sh laptop"; exit 1; }
 done
+[ -d "$pydeps" ] || { echo "missing $pydeps: run bash setup.sh laptop"; exit 1; }
+set_harness
 mkdir -p logs
 log=logs/engine-$engine-$(date +%H%M%S).log
 
@@ -72,7 +74,7 @@ fi
 
 case $engine in
   mock) PORT=8100 profile=mock
-        "${run[@]}" "$SIF_DIR/perfstack.sif" perf mock --port $PORT > "$log" 2>&1 & ;;
+        "${harness[@]}" -m perf.cli mock --port $PORT > "$log" 2>&1 & ;;
   cpu)  profile=vllm-cpu
         # VLLM_CPU_KVCACHE_SPACE: GB of RAM for the KV cache; keep it well under your free RAM
         "${run[@]}" "${engine_env[@]}" --env VLLM_CPU_KVCACHE_SPACE=${KV_GB:-4} "$SIF_DIR/vllm-cpu.sif" \
@@ -108,7 +110,6 @@ if [ "$engine" != mock ]; then
   sets+=(--set "server.dtype=\"${DTYPE:-auto}\"")
   [ "$engine" = gpu ] && sets+=(--set "server.gpu_memory_utilization=${GPU_MEM:-0.80}")
 fi
-gpu_flags=()
-[ "$engine" = gpu ] && gpu_flags=(--nv)  # so the GPU agent sees NVML instead of going synthetic
-"${run[@]}" "${gpu_flags[@]}" "$SIF_DIR/perfstack.sif" perf run --model "$profile" --workload "$workload" \
+[ "$engine" = gpu ] && set_harness --nv  # so the GPU agent sees NVML instead of going synthetic
+"${harness[@]}" -m perf.cli run --model "$profile" --workload "$workload" \
   --base-url http://127.0.0.1:$PORT "${sets[@]}" "$@"

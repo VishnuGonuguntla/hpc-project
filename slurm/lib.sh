@@ -6,7 +6,6 @@ source "$repo/slurm/config.env"
 if [ -z "${arch:-}" ]; then
   case $(uname -m) in aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; *) arch=$(uname -m) ;; esac
 fi
-PY=3.12  # python of the tools image; pydeps are built for it
 root=$WORK/void
 images=$root/images/$arch
 tools_sif=$images/python$PY.sif  # proxy and task checks

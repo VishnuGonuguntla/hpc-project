@@ -13,6 +13,12 @@ usage() { sed -n '3,8s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 die() { echo "FATAL: $*" >&2; exit 1; }
 step() { printf '\n===== %s =====\n' "$*"; }
 
+# Python packages, versions from uv.lock. core: proxy, perf, perf_requests (cluster and laptop)
+core_packages=(httpx2==2.16.0 starlette==1.10.0 uvicorn==0.54.0
+               httpx==0.29.0 pyarrow==26.0.1 pandas==3.1.2 numpy==2.5.5 nvidia-ml-py==13.620.70)
+# analysis (laptop): record/analyze.py rebuilds tokens with transformers and jinja2; duckdb for queries
+analysis_packages=(transformers==5.27.1 jinja2==3.1.6 duckdb==2.0.1)
+
 # ---------------------------------------------------------------- laptop
 
 row() { printf '%-18s %-8s %-22s %s\n' "$@"; }
@@ -47,7 +53,8 @@ report() {
   find_agent pi PI_BIN
   find_agent opencode OPENCODE_BIN
   find_agent codex CODEX_BIN
-  find_image perfstack ""
+  find_image python "$PY-slim"
+  if packages_ready; then row "python packages" found "-" "$pydeps"; else row "python packages" missing "-" "$pydeps"; fi
   find_image "vllm-$engine" "$ENGINE_TAG"
   if [ -n "$models" ]; then
     while read -r m; do row "${m##*/}" found "local model" "$m"; done <<<"$models"
@@ -56,31 +63,34 @@ report() {
   python3 "$repo/scripts/pull_models.py" --list
 }
 
-build_harness() {  # perfstack.sif holds a copy of the code: rebuild it when the code is newer
-  # not for the laptop files in config/: the harness does not read them, and the model pull after
-  # the build writes laptop-models.lock
-  local sif=$SIF_DIR/perfstack.sif
-  if [ -f "$sif" ] && [ -z "$(find perf config tests pyproject.toml docker/perfstack.def -type f \
-       -not -path '*/__pycache__/*' \
-       -not -name 'laptop-models.*' -not -name paths.env.example -newer "$sif" -print -quit)" ]; then
+pull_image() {  # pull_image <name> <tag> <image>: $SIF_DIR/<name>.sif, its tag in <name>.sif.tag
+  local sif=$SIF_DIR/$1.sif
+  # no .tag file: an image pulled by hand, keep it
+  if [ -f "$sif" ] && { [ ! -f "$sif.tag" ] || [ "$(cat "$sif.tag")" = "$2" ]; }; then
     echo "already there: $sif"; return
   fi
   rm -f "$sif.tmp"
-  apptainer build "$sif.tmp" docker/perfstack.def || die "build failed; see Troubleshooting in docs/setup.md"
+  apptainer pull "$sif.tmp" "$3:$2" || die "pull failed; see Troubleshooting in docs/setup.md"
   mv "$sif.tmp" "$sif"
+  echo "$2" > "$sif.tag"
 }
 
-pull_engine() {  # the cluster's vLLM version, so laptop and cluster run the same engine
-  local sif=$SIF_DIR/vllm-$engine.sif image=docker://vllm/vllm-openai:$ENGINE_TAG
-  [ "$engine" = gpu ] || image=docker://public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo:$ENGINE_TAG
-  # no .tag file: an image pulled by hand, keep it
-  if [ -f "$sif" ] && { [ ! -f "$sif.tag" ] || [ "$(cat "$sif.tag")" = "$ENGINE_TAG" ]; }; then
-    echo "already there: $sif"; return
-  fi
-  rm -f "$sif.tmp"
-  apptainer pull "$sif.tmp" "$image" || die "pull failed; see Troubleshooting in docs/setup.md"
-  mv "$sif.tmp" "$sif"
-  echo "$ENGINE_TAG" > "$sif.tag"
+packages_wanted() { echo "python $PY: ${core_packages[*]} ${analysis_packages[*]}"; }
+packages_ready() { [ -f "$pydeps/.packages" ] && [ "$(cat "$pydeps/.packages")" = "$(packages_wanted)" ]; }
+
+install_packages() {  # into $pydeps, mounted into the python image; redone when the list changes
+  if packages_ready; then echo "already there: $pydeps"; return; fi
+  rm -rf "$pydeps.tmp"
+  apptainer exec --userns --bind "$SIF_DIR" --bind "$APPTAINER_TMPDIR" --env "TMPDIR=$APPTAINER_TMPDIR" "$python_sif" \
+    pip install --quiet --no-cache-dir --only-binary=:all: --target "$pydeps.tmp" \
+    "${core_packages[@]}" "${analysis_packages[@]}" || die "installing the python packages failed"
+  rm -rf "$pydeps"
+  mv "$pydeps.tmp" "$pydeps"
+  set_harness
+  "${harness[@]}" -c "import duckdb, httpx, httpx2, jinja2, numpy, pandas, pyarrow, pynvml, starlette, transformers, uvicorn" ||
+    die "a python package does not import"
+  packages_wanted > "$pydeps/.packages"  # last: a broken install is redone
+  echo "ok: ${core_packages[*]} ${analysis_packages[*]}"
 }
 
 laptop() {
@@ -94,7 +104,10 @@ laptop() {
     shift
   done
   [ "$(uname -s)" = Linux ] || die "only Linux for now (on Windows: inside WSL2)"
-  command -v python3 >/dev/null || die "python3 is missing"
+  local tool
+  for tool in python3 curl; do
+    command -v $tool >/dev/null || die "$tool is missing (Ubuntu: sudo apt install $tool)"
+  done
   cd "$repo"
   [ ! -e .env ] || [ -d .env ] || die ".env is a file; setup needs a folder .env/ for paths.env"
   if [ ! -e .env/paths.env ]; then
@@ -104,7 +117,7 @@ laptop() {
   fi
   source scripts/env.sh
   load_paths
-  source slurm/config.env  # ENGINE_TAG
+  source slurm/config.env  # ENGINE_TAG, PY
   if [ -z "$engine" ]; then
     if nvidia-smi -L >/dev/null 2>&1; then engine=gpu; else engine=cpu; fi
   fi
@@ -122,16 +135,20 @@ laptop() {
     export APPTAINER_TMPDIR=$SIF_DIR/tmp
     mkdir -p "$APPTAINER_TMPDIR"
   fi
-  step "harness image (perfstack.sif)"
-  build_harness
+  step "python image $PY"
+  pull_image python "$PY-slim" docker://python
+  step "python packages for perf, proxy, analysis"
+  install_packages
   step "engine image vLLM $ENGINE_TAG for $engine (several GB)"
-  pull_engine
+  if [ "$engine" = gpu ]; then pull_image vllm-gpu "$ENGINE_TAG" docker://vllm/vllm-openai
+  else pull_image vllm-cpu "$ENGINE_TAG" docker://public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo; fi
   step "models of config/laptop-models.txt"
   python3 scripts/pull_models.py
   step "perf doctor"
   local nv=()
   [ "$engine" = cpu ] || nv=(--nv)
-  apptainer exec --userns ${nv[@]+"${nv[@]}"} "$SIF_DIR/perfstack.sif" perf doctor
+  set_harness ${nv[@]+"${nv[@]}"}
+  "${harness[@]}" -m perf.cli doctor
   step "ready"
   echo "bash scripts/bench.sh mock smoke                              # test the pipeline, no model"
   echo "MODEL=tinyllama-1.1b bash scripts/bench.sh $engine cpu-smoke       # a real benchmark"
@@ -192,13 +209,12 @@ pull "$tools_sif" "$mirror/library/python:$PY-slim"
 step "python packages for proxy, perf_stack, perf_requests ($wheel_platform, python $PY)"
 if [ -d "$pydeps/pyarrow" ]; then echo "already there"; else
   rm -rf "$pydeps" "$pydeps.tmp"
-  # versions from uv.lock; a *.tmp folder first, so an interrupted install is redone, not skipped.
+  # a *.tmp folder first, so an interrupted install is redone, not skipped.
   # manylinux_2_28 too: newer pyarrow/numpy wheels exist only for it (python:3.12-slim has glibc 2.36)
   apptainer exec "$mirror/library/python:$PY-slim" pip install --quiet --target "$pydeps.tmp" \
     --platform "$wheel_platform" --platform "${wheel_platform/manylinux2014/manylinux_2_28}" \
     --python-version "$PY" --only-binary=:all: \
-    httpx2==2.16.0 starlette==1.10.0 uvicorn==0.54.0 \
-    httpx==0.29.0 pyarrow==26.0.1 pandas==3.1.2 numpy==2.5.5 nvidia-ml-py==13.620.70
+    "${core_packages[@]}"
   mv "$pydeps.tmp" "$pydeps"
 fi
 

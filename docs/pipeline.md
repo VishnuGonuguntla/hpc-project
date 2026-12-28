@@ -52,7 +52,7 @@ Re-running skips what is already there.
 | Record | `setup-<arch>.txt` | versions and image checksums |
 
 What is used is set in `slurm/config.env`: `ENGINE`, `ENGINE_TAG`, `ENGINE_ARGS`, `AGENT`,
-`AGENT_VERSION`, `MODEL`, `MAX_LEN`.
+`AGENT_VERSION`, `MODEL`, `MAX_LEN`, `AGENT_TIMEOUT`.
 
 ### Agents
 
@@ -166,7 +166,7 @@ $WORK/void/results/<date>_<time>_<jobid>_[<agent>_]<engine>_<model>_<task>_<rand
 |---|---|
 | `ok` | finished (smoke: all checks passed; agent: the agent exited 0) |
 | `failed` | something broke; the log shows the first error |
-| `timeout` | the deadline signal came (walltime minus 300 s) |
+| `timeout` | the deadline signal came (walltime minus 300 s), or an agent run hit `AGENT_TIMEOUT` (config.env, default 1800 s; its check still runs) |
 | `stopped` | Ctrl-C or `scancel` |
 
 `passed` (true or false) is separate from the status: it is the task check's verdict.

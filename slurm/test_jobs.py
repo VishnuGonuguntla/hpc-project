@@ -92,7 +92,8 @@ def manifests(root):
 
 def no_leftovers(tmp_path):
     assert list((tmp_path / "scratch").iterdir()) == []
-    assert list((tmp_path / "void/endpoints").iterdir()) == []
+    endpoints = tmp_path / "void/endpoints"  # only serve and batch jobs write one
+    assert not endpoints.exists() or list(endpoints.iterdir()) == []
     ps = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
     assert str(tmp_path) not in ps  # no fake engine, proxy or agent of this test still runs
 
@@ -132,6 +133,16 @@ def test_batch_deadline_reaches_the_running_agents(tmp_path):
         no_leftovers(tmp_path)
     finally:
         job.kill()
+
+
+def test_agent_timeout_stops_a_hung_agent_and_still_checks(tmp_path):
+    root, env = fake_job_env(tmp_path, "47", tool_s=60)
+    job = subprocess.run(["bash", str(REPO / "slurm/run.sbatch"), "agent", "hello-edit"],
+                         env=env | {"AGENT_TIMEOUT": "3"}, capture_output=True, text=True, timeout=120)
+    (m,) = [m for m in manifests(root).values() if m["mode"] == "agent"]
+    assert m["status"] == "timeout" and m["passed"] is False, job.stdout  # the fake Pi had not written yet
+    assert next(root.glob("results/*hello-edit*/check.txt")).exists()
+    no_leftovers(tmp_path)
 
 
 def test_chat_in_a_serve_job(tmp_path):

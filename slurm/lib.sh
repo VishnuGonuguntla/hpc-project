@@ -238,6 +238,7 @@ solve() {  # solve <task>: proxy, agent, check (if the task has one); status ok 
   run_agent "$1"
   # chat: leaving the UI ends the run normally, whatever exit code the agent gives (Ctrl-C: 130)
   [ "$agent_rc" = 0 ] || [ "$mode" = chat ] && status=ok
+  [ -n "${agent_timeout:-}" ] && status=timeout  # the check still scores what the sandbox holds
   [ -e "$repo/tasks/$1/check.py" ] && run_check "$1"
 }
 
@@ -304,9 +305,15 @@ EOF
     [ "$CPU_STATS" = 1 ] && box_wrap=(python3 "$repo/record/rusage.py" "$out/cpu-agent.json")
     box agent "${mounts[@]}" "$agent_sif" "${cmd[@]}" "$(cat "$task_dir/prompt.md")" \
       > "$out/agent.jsonl" 2> "$out/agent.stderr.log" < /dev/null &
-    pids+=($!)
-    wait $!
+    local agent_pid=$! watchdog
+    pids+=($agent_pid)
+    # AGENT_TIMEOUT: a hung tool call must not hold the job (1957585: the agent's ./jacobi ran 100 min)
+    { sleep "$AGENT_TIMEOUT"; touch "$scratch/agent-timeout"; kill -TERM "$agent_pid"; } 2>/dev/null &
+    watchdog=$!
+    wait $agent_pid
     agent_rc=$?
+    pkill -P "$watchdog" 2>/dev/null; kill "$watchdog" 2>/dev/null
+    [ -e "$scratch/agent-timeout" ] && agent_timeout=1 && echo "agent stopped after AGENT_TIMEOUT=${AGENT_TIMEOUT}s"
   fi
   echo "$AGENT exit code $agent_rc, $(cat "$out/llm.jsonl" 2>/dev/null | wc -l | tr -d ' ') model requests"
   [ "$agent_rc" = 0 ] || tail -20 "$out/agent.stderr.log" 2>/dev/null  # chat: stderr went to the terminal
